@@ -515,6 +515,12 @@ def _geo_route(args, root, max_output, timeout):
     return geo.route(args.get("from") or "", args.get("to") or "", timeout)
 
 
+def _now(_args, root, max_output, timeout):
+    from datetime import datetime
+    now = datetime.now().astimezone()
+    return f"{now.isoformat(timespec='seconds')} ({now.tzname()})"
+
+
 # ---------------- 엑셀 (openpyxl) ----------------
 
 def _excel_summary(args, root, max_output, timeout):
@@ -945,6 +951,7 @@ def _omp(args: Args, root: str, max_output: int, timeout: int) -> str:
 
 TOOLS: Dict[str, ToolFn] = {
     "bash": _bash,
+    "now": _now,
     "system_info": _system_info,
     "service_status": _service_status,
     "process_list": _process_list,
@@ -989,6 +996,7 @@ TOOLS: Dict[str, ToolFn] = {
 
 SCHEMAS = {
     "bash": "args: {command:str} — 샌드박스 셸 실행(차단패턴/타임아웃 적용)",
+    "now": "args: {} — 지금 서버 시각을 ISO8601(오프셋·타임존명 포함)로 반환",
     "read_file": "args: {path:str, max_lines?:int} — 번호 매긴 파일 읽기",
     "write_file": "args: {path:str, content:str} — 파일 생성/전체 저장",
     "edit_file": "args: {path:str, old_string:str, new_string:str, replace_all?:bool, whole_word?:bool} — 부분 치환 (whole_word=true면 단어 단위만)",
