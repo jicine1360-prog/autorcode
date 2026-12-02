@@ -388,6 +388,34 @@ autorcode tui qwen3.8:27b-bf16    # 모델 지정
 > Textual 은 **선택 의존성**이다. 없으면 `autorcode tui` 는 설치 안내와 함께 종료하고,
 > 나머지 CLI(`run`/`chat`/`bot` 등)는 표준 라이브러리만으로 그대로 동작한다.
 
+## autormini — 저사양 GPU 자동 분산 (autorcode mini / autormini)
+
+16GB 이하 GPU PC 에서 **35B급 MoE**(기본 `qwen3.6:35b` — 총량 35B, 활성 ~3B)를
+GPU + RAM + NVMe 에 자동 분배해서 띄우는 TUI 모드.
+
+```bash
+autormini                        # 하드웨어 감지 → 모델 자동 선택 → TUI
+autormini qwen3.6:35b --yes      # 모델 지정 + 승인 자동
+autorcode mini                   # 동일 (autorcode 하위명령)
+autorcode tui 에서 /mini          # 실행 중 TUI 에서 전환
+```
+
+시작 시 GPU(VRAM)/RAM/NVMe 를 감지해 배치를 계산하고, 파라미터가 박힌 변형 모델
+`autormini` 를 ollama 에 생성한 뒤 TUI 로 진입한다. 상태바에 배치가 표시된다.
+
+| 계층 | 배치 | 방법 |
+|---|---|---|
+| 어텐션 + KV 캐시 | GPU | llama.cpp 계층 분할 (`num_gpu` 자동 계산) |
+| MoE 전문가 웨이트 | RAM | 나머지 계층 (MoE 는 활성 ~3B 라 실용 속도) |
+| RAM 부족분 | NVMe | mmap 페이지인 — 첫 응답·콜드 전문가는 느림 |
+
+- **GPU 감지**: NVIDIA(`nvidia-smi`) · AMD 라데온(`rocm-smi` — ollama 가 ROCm
+  가속 자동 적용) · 폴백(레지스트리/`Win32_VideoController`, 4GB 넘는 카드 정확)
+- **모델 후보**: `qwen3.6:35b` → `qwen3:30b-a3b` → `gpt-oss:20b` → `qwen3:8b`
+  (예산에 들어가는 첫 후보. NVMe 가 없고 어느 후보도 안 담기면 명확히 실패)
+- **오버라이드**: `AUTORMINI_MODEL`, `AUTORMINI_NUM_GPU`(GPU 계층 수 강제),
+  `AUTORMINI_CTX`(기본 8192), `OLLAMA_HOST`
+
 ## 동작 구조
 `판단(LLM) ↔ tool_calls 프로토콜(네이티브, 폴백 시 JSON) ↔ 하네스(도구 실행/권한/샌드박스)`
 

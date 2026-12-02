@@ -1,0 +1,419 @@
+"""autormini 플래너 — 16GB 이하 GPU PC에서 35B급 MoE 를 자동 분산 실행.
+
+감지(GPU/RAM/NVMe) → 모델 선택 → ollama 기동 → 계층 분배(GPU/CPU) 결정 →
+파라미터가 박힌 변형 모델(``autormini``) 생성. ollama 가 OpenAI 호환 /v1 을
+노출하므로 하네스(harness.llm) 은 그대로 재사용한다.
+
+분산 원리:
+- ollama 엔진(llama.cpp)은 계층 단위로 GPU/CPU 에 나눠 올린다 (num_gpu).
+- 모델 파일은 mmap 되므로 RAM 에 상주하지 못한 웨이트는 NVMe 에서 페이지인
+  된다. 별도 NVMe 오프로드 옵션은 불필요 — 대신 느리다는 걸 plan.notes 로 알린다.
+- MoE(A3B) 는 활성 파라미터가 ~3B 라 CPU 쪽 전문가 연산도 실용적 속도가 난다.
+
+환경변수 오버라이드: AUTORMINI_MODEL, AUTORMINI_NUM_GPU, AUTORMINI_CTX,
+OLLAMA_HOST (기본 http://127.0.0.1:11434). stdlib 만 쓴다.
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").replace("0.0.0.0", "127.0.0.1")
+VARIANT = "autormini"
+
+# VRAM 관리 여유 — 데스크톱/드라이버/디스플레이 출력 물량과 KV 캐시 급변분
+_VRAM_RESERVE_MIB = 1200
+_RAM_FRACTION = 0.6          # 다른 프로그램들 몫을 남기고 쓸 RAM 비율
+
+# 기본 타깃: 35B급 MoE. 활성 파라미터가 작을수록 CPU 분배 속도가 낫다.
+# q4_gib 는 Q4_K_M 권장 크기(파라미터당 ~0.58B)의 대략값.
+@dataclass
+class ModelSpec:
+    name: str
+    layers: int
+    q4_gib: float
+    moe: bool = True
+
+CANDIDATES = (
+    ModelSpec("qwen3.6:35b", layers=48, q4_gib=21.0),
+    ModelSpec("qwen3:30b-a3b", layers=48, q4_gib=18.5),
+    ModelSpec("gpt-oss:20b", layers=24, q4_gib=13.0),
+    ModelSpec("qwen3:8b", layers=36, q4_gib=5.0, moe=False),
+)
+
+
+# ------------------------------------------------------------------ 하드웨어 감지
+
+@dataclass
+class Hardware:
+    os_name: str
+    gpu_backend: str          # nvidia | rocm | drm | win-fallback | none
+    gpu_name: str
+    vram_total_mib: int
+    vram_used_mib: int
+    ram_total_mib: int
+    ram_avail_mib: int
+    nvme: bool
+
+
+def detect() -> Hardware:
+    gpu_backend, gpu_name, vram_total, vram_used = _detect_gpu()
+    ram_total, ram_avail = _detect_ram()
+    return Hardware(
+        os_name="windows" if os.name == "nt" else "linux",
+        gpu_backend=gpu_backend,
+        gpu_name=gpu_name or "GPU 없음",
+        vram_total_mib=vram_total,
+        vram_used_mib=vram_used,
+        ram_total_mib=ram_total,
+        ram_avail_mib=ram_avail,
+        nvme=_detect_nvme(),
+    )
+
+
+def _detect_gpu():
+    """nvidia-smi → rocm-smi → DRM(sysfs) → Windows 폴백 순. (backend, 이름, 총량, 사용량)"""
+    for probe in (_nvidia_smi, _rocm_smi, _drm_vram, _win_video):
+        try:
+            got = probe()
+        except Exception:
+            got = None
+        if got and got[2] > 0:
+            return got
+    return "none", "", 0, 0
+
+
+def _nvidia_smi():
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    r = subprocess.run(
+        [exe, "--query-gpu=name,memory.total,memory.used",
+         "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, timeout=10)
+    line = (r.stdout or "").strip().splitlines()
+    if r.returncode != 0 or not line:
+        return None
+    f = [x.strip() for x in line[0].split(",")]
+    if len(f) < 3:
+        return None
+    return "nvidia", f[0], int(float(f[1])), int(float(f[2]))
+
+
+def _rocm_smi():
+    exe = shutil.which("rocm-smi")
+    if not exe:
+        return None
+    r = subprocess.run([exe, "--showmeminfo", "vram", "--json"],
+                       capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        return None
+    data = json.loads(r.stdout or "{}")
+    total = used = 0
+    for card in data.values():
+        if not isinstance(card, dict):
+            continue
+        for k, v in card.items():
+            if "Total" in k and "VRAM" in k:
+                total = max(total, int(float(v)))
+            if "Used" in k and "VRAM" in k:
+                used = max(used, int(float(v)))
+    if not total:
+        return None
+    return "rocm", "AMD GPU", total >> 20, used >> 20
+
+
+def _drm_vram():
+    """리눅스 AMD/통합 GPU — sysfs. nvidia-smi 가 없는 환경의 폴백."""
+    best = None
+    for p in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
+        try:
+            with open(p) as f:
+                total = int(f.read().strip())
+            used = 0
+            up = os.path.join(os.path.dirname(p), "mem_info_vram_used")
+            if os.path.exists(up):
+                with open(up) as f:
+                    used = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        if total > 0 and (best is None or total > best[2]):
+            best = ("drm", "AMD/내장 GPU", total >> 20, used >> 20)
+    return best
+
+
+def _win_video():
+    """Windows 공통 폴백 — 레지스트리 qwMemorySize(4GB 넘는 카드 정확),
+    실패 시 Win32_VideoController(32비트 한계). 라데온/내장 그래픽 포함."""
+    name, mib = "", 0
+    try:
+        import winreg
+        cls = (r"SYSTEM\CurrentControlSet\Control\Class"
+               r"\{4d36e968-e325-11ce-bfc1-08002be10318}")
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cls) as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                sub = winreg.EnumKey(root, i)
+                if not sub.startswith("0"):
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        dname, _ = winreg.QueryValueEx(k, "DriverDesc")
+                        try:
+                            q, _ = winreg.QueryValueEx(k, "qwMemorySize")
+                            dmib = int(q) >> 20
+                        except OSError:
+                            dmib = 0
+                except OSError:
+                    continue
+                if dmib > mib:
+                    name, mib = dname, dmib
+    except (ImportError, OSError):
+        pass
+    if mib <= 0:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM "
+             "-Descending | Select-Object -First 1 Name,AdapterRAM "
+             "| ConvertTo-Json -Compress"],
+            capture_output=True, text=True, timeout=20)
+        try:
+            d = json.loads(r.stdout or "{}")
+            ram = int(d.get("AdapterRAM") or 0)
+            if ram > 0:
+                name, mib = d.get("Name", ""), ram >> 20
+        except (ValueError, TypeError):
+            pass
+    if mib <= 0:
+        return None
+    return "win-fallback", name, mib, 0
+
+
+def _detect_ram():
+    if os.name == "nt":
+        import ctypes
+
+        class _MSX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong)]
+
+        ms = _MSX(); ms.dwLength = ctypes.sizeof(_MSX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return ms.ullTotalPhys >> 20, ms.ullAvailPhys >> 20
+        return 0, 0
+    info = {}
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                if k in ("MemTotal", "MemAvailable"):
+                    info[k] = int(v.split()[0])
+    except OSError:
+        return 0, 0
+    return info.get("MemTotal", 0) >> 10, info.get("MemAvailable", 0) >> 10
+
+
+def _detect_nvme() -> bool:
+    if os.name == "nt":
+        for cmd in ("Get-PhysicalDisk", "Get-Disk"):
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"{cmd} | Where-Object BusType -eq 'NVMe' | "
+                 "Select-Object -First 1 | ConvertTo-Json -Compress"],
+                capture_output=True, text=True, timeout=20)
+            if (r.returncode == 0 or "DeviceId" in (r.stdout or "")
+                    or "FriendlyName" in (r.stdout or "")):
+                if (r.stdout or "").strip().startswith("{"):
+                    return True
+        return False
+    return bool(glob.glob("/sys/block/nvme*"))
+
+
+# ------------------------------------------------------------------ 플래너 (순수 로직)
+
+@dataclass
+class Plan:
+    model: str
+    layers: int
+    num_gpu: int
+    num_ctx: int
+    model_gib: float
+    paging: bool                     # RAM 부족분을 NVMe 페이지인으로 감당
+    notes: list = field(default_factory=list)
+    variant: str = ""
+    base_url: str = ""
+
+
+def _spec_of(model: str) -> Optional[ModelSpec]:
+    for s in CANDIDATES:
+        if s.name == model:
+            return s
+    # 카탈로그에 없는 태그 — '35b' 류 크기 힌트로 Q4 크기를 때려 맞춘다.
+    m = re.search(r"(\d+(?:\.\d+)?)b", model.lower())
+    if m:
+        params = float(m.group(1)) * 1e9
+        return ModelSpec(model, layers=48, q4_gib=round(params * 0.58 / 2**30, 1))
+    return ModelSpec(model, layers=48, q4_gib=16.0)
+
+
+def _budget(hw: Hardware):
+    """VRAM 예산(MiB, KV 캐시 제외 전)과 RAM 예산(GiB)."""
+    vram = max(0, hw.vram_total_mib - hw.vram_used_mib - _VRAM_RESERVE_MIB)
+    ram = hw.ram_avail_mib / 1024 * _RAM_FRACTION
+    return vram, ram
+
+
+def plan_for(hw: Hardware, model: str = "") -> Plan:
+    """모델 확정 + 계층 분배 계산. 배치 불가(저장소 없음)면 RuntimeError."""
+    model = model or os.getenv("AUTORMINI_MODEL", "")
+    vram_budget_mib, ram_budget_gib = _budget(hw)
+
+    if model:
+        spec = _spec_of(model)
+        chosen, paging = spec, spec.q4_gib > vram_budget_mib / 1024 + ram_budget_gib
+        if paging and not hw.nvme:
+            need = spec.q4_gib - vram_budget_mib / 1024 - ram_budget_gib
+            raise RuntimeError(
+                f"{model} 은 VRAM+RAM 예산({vram_budget_mib/1024:.1f}+{ram_budget_gib:.0f}GiB)에 "
+                f"안 들어간다({spec.q4_gib:.0f}GiB, 부족 {need:.0f}GiB). NVMe 가 없어 페이지인도 불가 — "
+                "더 작은 모델을 지정하거나 AUTORMINI_MODEL 로 다른 태그를 쓰자")
+    else:
+        chosen, paging = None, False
+        for spec in CANDIDATES:
+            if spec.q4_gib <= vram_budget_mib / 1024 + ram_budget_gib:
+                chosen = spec
+                break
+        if chosen is None:
+            if not hw.nvme:
+                raise RuntimeError(
+                    f"VRAM+RAM 예산({vram_budget_mib/1024:.1f}+{ram_budget_gib:.0f}GiB)에 "
+                    "후보 모델 중 들어가는 게 없고 NVMe 도 없다 — RAM 증설 또는 더 작은 모델 수동 지정")
+            chosen, paging = CANDIDATES[-1], True   # 최소 모델도 안 담기면 NVMe 페이지인이라도
+
+    notes = []
+    if paging:
+        notes.append("RAM 예산 부족분은 NVMe 페이지인으로 감당 — 첫 응답·콜드 전문가는 느리다")
+    if not paging and chosen.moe:
+        notes.append("MoE 전문가 웨이트는 RAM, 어텐션·KV 는 GPU 중심으로 배치된다")
+
+    num_ctx = int(os.getenv("AUTORMINI_CTX", "8192") or 8192)
+    if num_ctx <= 0:
+        num_ctx = 8192
+    num_gpu_env = os.getenv("AUTORMINI_NUM_GPU", "")
+    if num_gpu_env.isdigit():
+        num_gpu = min(int(num_gpu_env), chosen.layers)
+    else:
+        # KV 캐시 대략치(GiB) — 계층 48·GQA 8 기준 ~2KB/토큰 상한
+        kv_gib = num_ctx * 2048 / 2**30
+        usable = max(0.0, vram_budget_mib / 1024 - kv_gib)
+        num_gpu = int(chosen.layers * min(1.0, usable / chosen.q4_gib))
+    if hw.vram_total_mib <= 0:
+        num_gpu = 0
+        notes.append("GPU 미감지 — 순수 CPU+RAM(mmap) 모드로 실행")
+    num_gpu = max(0, min(num_gpu, chosen.layers))
+
+    return Plan(model=chosen.name, layers=chosen.layers, num_gpu=num_gpu,
+                num_ctx=num_ctx, model_gib=chosen.q4_gib, paging=paging,
+                notes=notes)
+
+
+def status_line(hw: Hardware, plan: Plan) -> str:
+    def gib(mib):
+        return f"{mib/1024:.0f}"
+    gpu = (f"GPU {gib(hw.vram_total_mib - hw.vram_used_mib)}/"
+           f"{gib(hw.vram_total_mib)}G" if hw.vram_total_mib else "GPU —")
+    return (f"{plan.model} GPU{plan.num_gpu}L/CPU{plan.layers - plan.num_gpu}L · "
+            f"{gpu} · RAM {gib(hw.ram_total_mib - hw.ram_avail_mib)}/"
+            f"{gib(hw.ram_total_mib)}G · NVMe {'✓' if hw.nvme else '—'}"
+            + (" · NVMe페이징" if plan.paging else ""))
+
+
+# ------------------------------------------------------------------ ollama 오케스트레이션
+
+def _version_ok(host: str, timeout: float = 2.0) -> bool:
+    try:
+        with urllib.request.urlopen(host + "/api/version", timeout=timeout) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def ensure_server(host: str = HOST):
+    """ollama 데몬 확인, 없으면 띄운다. 반환: (host, 새로 띄웠는지)"""
+    if _version_ok(host):
+        return host, False
+    exe = shutil.which("ollama")
+    if not exe:
+        raise RuntimeError("ollama 실행 파일이 없다 — https://ollama.com 에서 설치 후 다시")
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, **kw)
+    for _ in range(60):
+        if _version_ok(host):
+            return host, True
+        time.sleep(0.5)
+    raise RuntimeError("ollama 서버 기동 실패 — 'ollama serve' 를 수동으로 띄운 뒤 다시")
+
+
+def _have(host: str, model: str) -> bool:
+    try:
+        with urllib.request.urlopen(host + "/api/tags", timeout=5) as r:
+            tags = json.load(r)
+    except (OSError, ValueError):
+        return False
+    return any(m.get("name", "").rstrip() == model
+               or m.get("name", "").startswith(model + ":")
+               for m in tags.get("models", []))
+
+
+def pull(model: str, host: str, on_line: Callable[[dict], None]):
+    """모델 풀 — 진행 줄마다 on_line(status/total/completed dict) 콜백."""
+    req = urllib.request.Request(
+        host + "/api/pull", data=json.dumps({"name": model}).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        for raw in resp:
+            d = json.loads(raw)
+            if d.get("error"):
+                raise RuntimeError(f"pull 실패: {d['error']}")
+            on_line(d)
+
+
+def create_variant(base: str, num_gpu: int, num_ctx: int,
+                   host: str = HOST, name: str = VARIANT) -> str:
+    """파라미터를 박은 변형 모델 생성(재생성 시 교체) — 계층 분배의 실제 적용 지점."""
+    modelfile = (f"FROM {base}\n"
+                 f"PARAMETER num_gpu {num_gpu}\n"
+                 f"PARAMETER num_ctx {num_ctx}\n")
+    req = urllib.request.Request(
+        host + "/api/create", data=json.dumps(
+            {"model": name, "modelfile": modelfile, "stream": False}).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        d = json.load(resp)
+    if d.get("error"):
+        raise RuntimeError(f"변형 모델 생성 실패: {d['error']}")
+    return name
+
+
+def setup(model: str = "", host: str = HOST,
+          on_line: Callable[[dict], None] = lambda d: None):
+    """전체 흐름: 감지 → 서버 기동 → 모델 확정/풀 → 변형 모델 생성. (Hardware, Plan)"""
+    hw = detect()
+    host, spawned = ensure_server(host)
+    plan = plan_for(hw, model)
+    if not _have(host, plan.model):
+        pull(plan.model, host, on_line)
+    plan.variant = create_variant(plan.model, plan.num_gpu, plan.num_ctx, host)
+    plan.base_url = host + "/v1"
+    if spawned:
+        plan.notes.append("ollama 데몬이 꺼져 있어 새로 띄웠다")
+    return hw, plan

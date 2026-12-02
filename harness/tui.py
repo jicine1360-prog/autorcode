@@ -16,7 +16,7 @@ import 하는 시점이 아니라 ``run_tui`` 호출 시점에 안내 메시지�
    Ctrl+V     텍스트 붙여넣기(여러 줄은 한 줄로 합침)
    /voice     음성방 참여 — 폰/PC 브라우저 마이크와 같은 대화(터미널은 자막·타이핑으로 참여)
    /duet      봇끼리 대화 — /duet <주제> 로 로이와 봇이 자동 대화(각자 다른 목소리), /duet stop 중단
-   슬래시     /help /model /sessions /theme /status /tools /clear /auto /approve /pause /resume /cancel /compact /copy /image /voice /duet /quiet /todo /quit
+   슬래시     /help /model /sessions /theme /status /tools /clear /auto /approve /pause /resume /cancel /compact /copy /image /voice /duet /mini /quiet /todo /quit
 """
 import difflib
 import glob
@@ -934,6 +934,9 @@ def _build_app_classes():
             ]
             if getattr(self, "_attachment", None):
                 parts.append((f"  첨부 {len(self._attachment)}", "bold yellow"))
+            mini = getattr(self, "_mini_status", "")
+            if mini:
+                parts.append((f"  ⚡ {mini}", "dim cyan"))
             if self._voice_on:
                 parts.append(("  🎤 음성방", "bold green"))
             w.update(Text.assemble(*parts))
@@ -1041,6 +1044,45 @@ def _build_app_classes():
             if ans:
                 self._mount(AssistantMessage(ans))
 
+        # ---- /mini — autormini 자동 분산 구성 ----
+        def _mini_cmd(self, rest):
+            if getattr(self, "_mini_running", False):
+                self._notice("이미 /mini 구성 중입니다", "warn")
+                return
+            self._mini_running = True
+            self._notice(f"autormini 구성 시작{(' — ' + rest) if rest else ''} "
+                         "(감지·모델 받기는 몇 분 걸릴 수 있다)")
+            self._mini_worker(rest)
+
+        @work(thread=True, exclusive=True, group="mini")
+        def _mini_worker(self, rest):
+            try:
+                from harness import autoplan
+                hw, plan = autoplan.setup(rest or None, on_line=lambda d: None)
+            except Exception as e:  # 워커 예외가 UI 를 죽이지 않게
+                self.call_from_thread(self._notice, f"autormini 실패: {e}", "warn")
+                self.call_from_thread(setattr, self, "_mini_running", False)
+                return
+
+            def done():
+                # 모델 선택기(_on_model_picked)와 같은 전환 경로 — agent 재구성 포함
+                self.cfg.base_url, self.cfg.api_key = plan.base_url, "ollama"
+                self.cfg.model_fast = self.cfg.model_smart = plan.variant
+                if not self.cfg.reasoning_effort:
+                    self.cfg.reasoning_effort = "none"
+                self.initial_model = plan.variant
+                self._mini_status = autoplan.status_line(hw, plan)
+                self._mini_running = False
+                self._build_agent()
+                self._refresh_status()
+                note = (f"autormini 준비: {plan.model} → {plan.variant} · "
+                        f"GPU {plan.num_gpu}L/CPU {plan.layers - plan.num_gpu}L · "
+                        f"컨텍스트 {plan.num_ctx}")
+                if plan.paging:
+                    note += " · RAM 부족분은 NVMe 페이지인 (느림)"
+                self._notice(note, "ok")
+            self.call_from_thread(done)
+
         # ---- 슬래시 명령 ----
         def _slash(self, task):
             cmd = task.split()[0]
@@ -1119,6 +1161,8 @@ def _build_app_classes():
                 self._voice_toggle(rest)
             elif cmd == "/duet":
                 self._duet_cmd(rest)
+            elif cmd == "/mini":
+                self._mini_cmd(rest)
             elif cmd == "/quiet":
                 self._notice("TUI 는 --quiet 대신 카드 접기로 대체됩니다")
             elif cmd in ("/quit", "/exit"):
@@ -1682,6 +1726,7 @@ SLASH_HELP = {
     "/image": "그림 첨부 (경로 생략 시 클립보드)",
     "/voice": "음성방 참여 on|off — 폰/PC 브라우저와 같은 대화",
     "/duet": "봇끼리 대화 시작 /duet <주제> · 중단 /duet stop",
+    "/mini": "autormini — GPU/RAM/NVMe 자동 분산 35B MoE (/mini [모델])",
     "/quit": "종료",
 }
 

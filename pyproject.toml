@@ -1,6 +1,6 @@
 [project]
 name = "autorcode"
-version = "2.4.0"
+version = "2.5.0"
 description = "Local-first LLM agent CLI — model routing + sandboxed tool execution on your own server (Ollama by default)"
 readme = {file = "README.md", content-type = "text/markdown"}
 requires-python = ">=3.9"
@@ -27,6 +27,7 @@ Issues = "https://github.com/jicine1360-prog/autorcode/issues"
 
 [project.scripts]
 autorcode = "harness.cli:main"
+autormini = "harness.cli:main_mini"
 
 [project.optional-dependencies]
 tui = ["textual>=0.60"]

@@ -612,6 +612,34 @@ def cmd_tui(args) -> int:
     return tui.run(cfg, model=model)
 
 
+def cmd_mini(args) -> int:
+    """autormini — GPU/RAM/NVMe 를 감지해 35B급 MoE 를 자동 분산으로 띄운 뒤 TUI.
+
+    16GB 이하 GPU PC 대상: 어텐션+KV 는 GPU, 전문가 웨이트는 RAM, 부족분은
+    NVMe 페이지인(mmap). 배치 계산은 harness.autoplan, TUI 는 그대로 cmd_tui.
+    """
+    from harness import autoplan
+
+    def _line(d):
+        total, done = d.get("total"), d.get("completed")
+        if total and done:
+            sys.stdout.write(f"\r  받는 중 {done / total * 100:5.1f}%   ")
+            sys.stdout.flush()
+        elif d.get("status"):
+            sys.stdout.write(f"\r  {str(d['status'])[:76]}   ")
+            sys.stdout.flush()
+
+    try:
+        hw, plan = autoplan.setup(getattr(args, "model", "") or None, on_line=_line)
+    except RuntimeError as e:
+        raise SystemExit(f"[오류] {e}")
+    print("\n" + autoplan.status_line(hw, plan))
+    for n in plan.notes:
+        print(f"  · {n}")
+    args.model = plan.variant
+    return cmd_tui(args)
+
+
 def cmd_bot(args) -> int:
     """폰 비서: 이름 있는 봇 토큰의 폴러 하나로 승인+명령을 처리한다."""
     config.setup_logging(args.verbose)
@@ -687,6 +715,24 @@ def main() -> int:
     p.add_argument("--no-session", action="store_true", help="기본 세션 저장 끔")
     p.set_defaults(fn=cmd_tui, cmd="tui")
 
+    p = sub.add_parser("mini", help="autormini — GPU/RAM/NVMe 감지 후 35B급 MoE 자동 분산 TUI")
+    p.add_argument("model", nargs="?", default="", help="ollama 모델명 (생략 시 하드웨어에 맞춰 자동 선택)")
+    p.add_argument("--yes", action="store_true", help="승인 자동 (모달 건너뜀)")
+    p.add_argument("--approve", choices=("auto", "telegram", "tty", "deny"), default="auto",
+                   help="승인 경로 (TUI 는 자체 모달 사용 — deny 면 전부 거부)")
+    p.add_argument("--auto", action="store_true", help="자율 모드 — 파괴적 명령만 승인")
+    p.add_argument("--quiet", action="store_true", help="(TUI 에선 무시 — 카드 접기로 대체)")
+    p.add_argument("--details", action="store_true", help="도구 결과 미리보기 확대")
+    p.add_argument("--no-stream", action="store_true", help="SSE 대신 일반 JSON 응답 사용")
+    p.add_argument("--max-tokens", type=int, default=None,
+                   help="응답 최대 출력 토큰 (기본 AGENT_MAX_TOKENS=8192)")
+    p.add_argument("--reasoning-effort", default=None,
+                   help="thinking 모델 추론 제어: none=추론 끔(로컬 기본) · low/medium/high")
+    p.add_argument("--verbose", action="store_true", help="진단 로그 출력")
+    p.add_argument("--session", help="히스토리 jsonl")
+    p.add_argument("--no-session", action="store_true", help="기본 세션 저장 끔")
+    p.set_defaults(fn=cmd_mini, cmd="mini")
+
     p = sub.add_parser("list", help="로컬 모델 목록")
     p.set_defaults(fn=cmd_list)
     p = sub.add_parser("chat", help="도구 없는 단순 채팅")
@@ -716,6 +762,14 @@ def main() -> int:
     if args.cmd in ("run", "chat"):
         config.setup_logging(getattr(args, "verbose", False))
     return args.fn(args) or 0
+
+
+def main_mini() -> int:
+    """``autormini`` 콘솔 진입점 — 하위명령 없이 곧바로 mini 로."""
+    if not sys.argv[1:] or sys.argv[1] not in (
+            "run", "tui", "mini", "list", "chat", "doctor", "mcp", "report", "bot", "help"):
+        sys.argv.insert(1, "mini")
+    return main()
 
 
 if __name__ == "__main__":
