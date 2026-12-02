@@ -411,6 +411,8 @@ autorcode tui 에서 /mini          # 실행 중 TUI 에서 전환
 
 - **GPU 감지**: NVIDIA(`nvidia-smi`) · AMD 라데온(`rocm-smi` — ollama 가 ROCm
   가속 자동 적용) · 폴백(레지스트리/`Win32_VideoController`, 4GB 넘는 카드 정확)
+- **실측**: 감지값·예산·후보별 적합은 `python -m harness.autoplan`,
+  윈도우 라데온 감지 낱개 점검은 PowerShell 에서 `scripts\radeon_check.ps1`
 - **모델 후보**: `qwen3.6:35b` → `qwen3:30b-a3b` → `gpt-oss:20b` → `qwen3:8b`
   (예산에 들어가는 첫 후보. NVMe 가 없고 어느 후보도 안 담기면 명확히 실패)
 - **오버라이드**: `AUTORMINI_MODEL`, `AUTORMINI_NUM_GPU`(GPU 계층 수 강제),

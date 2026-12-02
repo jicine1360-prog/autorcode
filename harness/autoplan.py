@@ -417,3 +417,34 @@ def setup(model: str = "", host: str = HOST,
     if spawned:
         plan.notes.append("ollama 데몬이 꺼져 있어 새로 띄웠다")
     return hw, plan
+
+
+def _main():
+    """실측 진입점 — python -m harness.autoplan. 감지값·예산·후보별 적합을 보여준다."""
+    hw = detect()
+    print(f"[GPU]   {hw.gpu_name} ({hw.gpu_backend}) · "
+          f"VRAM {hw.vram_total_mib / 1024:.1f} GiB"
+          + (f", 사용 중 {hw.vram_used_mib / 1024:.1f}" if hw.vram_total_mib else ""))
+    print(f"[RAM]   {hw.ram_avail_mib / 1024:.1f} / {hw.ram_total_mib / 1024:.1f} GiB 여유")
+    print(f"[NVMe]  {'있음' if hw.nvme else '없음'}   [OS] {hw.os_name}")
+    vram_mib, ram_gib = _budget(hw)
+    paging = " + NVMe 페이지인" if hw.nvme else ""
+    print(f"[예산]  VRAM {vram_mib / 1024:.1f} GiB + RAM {ram_gib:.1f} GiB{paging}")
+    try:
+        plan = plan_for(hw)
+    except RuntimeError as e:
+        print(f"[실패]  {e}")
+    print()
+    for spec in CANDIDATES:
+        fit = spec.q4_gib <= vram_mib / 1024 + ram_gib
+        mark = "OK " if fit else ("페이지인" if hw.nvme else "초과")
+        print(f"  {spec.name:<16} {spec.q4_gib:5.1f} GiB  {mark}")
+    print()
+    if isinstance(locals().get("plan"), Plan):
+        print(status_line(hw, plan))
+        for n in plan.notes:
+            print(f"  · {n}")
+
+
+if __name__ == "__main__":
+    _main()
