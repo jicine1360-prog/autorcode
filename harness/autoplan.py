@@ -45,6 +45,9 @@ CANDIDATES = (
     ModelSpec("qwen3:30b-a3b", layers=48, q4_gib=18.5),
     ModelSpec("gpt-oss:20b", layers=24, q4_gib=13.0),
     ModelSpec("qwen3:8b", layers=36, q4_gib=5.0, moe=False),
+    # GPU 없이 내장 그래픽+8GB RAM PC 도 도구 호출 에이전트를 돌리게 하는 최소 단계.
+    # qwen3 4B 는 네이티브 function calling 을 지원한다.
+    ModelSpec("qwen3:4b", layers=36, q4_gib=2.6, moe=False),
 )
 
 

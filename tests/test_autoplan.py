@@ -35,15 +35,29 @@ class PlanTest(unittest.TestCase):
                         (8192 - 600 - 1200) / 1024 + 8192 / 1024 * 0.6 + 0.01)
 
     def test_no_nvme_no_fit_raises(self):
-        """아무 후보도 안 담기고 NVMe 도 없으면 명확히 실패."""
+        """아무 후보도 안 담기고 NVMe 도 없으면 명확히 실패 (4B 도 안 담는 극단 구성)."""
         with self.assertRaises(RuntimeError):
-            plan_for(hw(vram=4096, ram=8192, ram_avail=4096, nvme=False))
+            plan_for(hw(vram=0, ram=8192, ram_avail=3000, nvme=False))
+
+    def test_gpu_free_8gb_ram_picks_4b(self):
+        """GPU 없이 8GB RAM PC → qwen3:4b 로 폴백 — 도구 호출 에이전트는 그대로."""
+        p = plan_for(hw(vram=0, ram=8192, ram_avail=6144, nvme=False))
+        self.assertEqual(p.model, "qwen3:4b")
+        self.assertEqual(p.num_gpu, 0)
+        self.assertFalse(p.paging)
 
     def test_nvme_paging_allows_big_model(self):
         """NVMe 있으면 예산 초과분을 페이지인으로 감당 — 단, 느리다고 알린다."""
-        p = plan_for(hw(vram=4096, ram=8192, ram_avail=3000))
+        p = plan_for(hw(vram=0, ram=8192, ram_avail=3000), "qwen3.6:35b")
+        self.assertEqual(p.model, "qwen3.6:35b")
         self.assertTrue(p.paging)
         self.assertTrue(any("NVMe" in n or "페이지인" in n for n in p.notes))
+
+    def test_nvme_auto_pick_falls_to_smallest_when_none_fits(self):
+        """자동 선택인데 아무 후보도 예산에 안 들면 최소 모델 + 페이지인."""
+        p = plan_for(hw(vram=0, ram=8192, ram_avail=3000))
+        self.assertEqual(p.model, "qwen3:4b")
+        self.assertTrue(p.paging)
 
     def test_requested_model_respected(self):
         p = plan_for(hw(), "qwen3.6:35b")

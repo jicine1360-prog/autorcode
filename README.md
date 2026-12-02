@@ -390,9 +390,18 @@ autorcode tui qwen3.8:27b-bf16    # 모델 지정
 
 ## autormini — 저사양 GPU 자동 분산 (autorcode mini / autormini)
 
-16GB 이하 GPU PC 에서 **35B급 MoE**(기본 `qwen3.6:35b` — 총량 35B, 활성 ~3B)를
-GPU + RAM + NVMe 에 자동 분배해서 띄우는 TUI 모드.
+증설 없이 있는 하드웨어만으로 로컬 에이전트를 돌리는 모드. 시작 때 GPU(VRAM)·RAM·
+NVMe 를 감지해 **그 예산에 맞는 모델과 배치**를 골라 준다 — 최상위는 35B급 MoE
+(`qwen3.6:35b`, 총량 35B·활성 ~3B), GPU 가 아예 없어도 `qwen3:4b` 까지 자동
+폴백하므로 내장 그래픽+8GB RAM PC 에서도 도구 호출 에이전트가 돈다.
 
+```powershell
+# 윈도우 (PowerShell, 원클릭 — Git Bash 불필요)
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\install.ps1
+```
+```bash
+bash install.sh                    # 리눅스 / 윈도우 Git Bash
+```
 ```bash
 autormini                        # 하드웨어 감지 → 모델 자동 선택 → TUI
 autormini qwen3.6:35b --yes      # 모델 지정 + 승인 자동
@@ -414,7 +423,8 @@ autorcode tui 에서 /mini          # 실행 중 TUI 에서 전환
 - **실측**: 감지값·예산·후보별 적합은 `python -m harness.autoplan`,
   윈도우 라데온 감지 낱개 점검은 PowerShell 에서 `scripts\radeon_check.ps1`
 - **모델 후보**: `qwen3.6:35b` → `qwen3:30b-a3b` → `gpt-oss:20b` → `qwen3:8b`
-  (예산에 들어가는 첫 후보. NVMe 가 없고 어느 후보도 안 담기면 명확히 실패)
+  → `qwen3:4b` (예산에 들어가는 첫 후보. NVMe 가 없고 어느 후보도 안 담기면
+  명확히 실패. qwen3 전 구간은 네이티브 function calling 지원 — 도구 호출 보장)
 - **오버라이드**: `AUTORMINI_MODEL`, `AUTORMINI_NUM_GPU`(GPU 계층 수 강제),
   `AUTORMINI_CTX`(기본 8192), `OLLAMA_HOST`
 

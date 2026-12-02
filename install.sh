@@ -3,9 +3,9 @@
 #   bash install.sh            → ~/.local/bin/autorcode (+ autormini)
 #   bash install.sh /usr/bin   → 시스템(권한 필요 시 sudo)
 #
-# 윈도우는 Git Bash(MSYS)에서 실행한다: BIN 에 autorcode.cmd / autormini.cmd 셈을
-# 만들어 PowerShell·CMD 에서 바로 쓰게 한다. GPU(라데온 포함) 감지 실측은
-# PowerShell 에서 scripts/radeon_check.ps1 — 설치 끝에 안내한다.
+# 윈도우는 가능하면 PowerShell 에서 install.ps1 (원클릭). 이 스크립트는 Git Bash
+# (MSYS) 사용자용: BIN 에 autorcode.cmd / autormini.cmd 셈을 만들어 PowerShell·CMD
+# 에서 바로 쓰게 한다. GPU(라데온 포함) 감지 실측은 scripts/radeon_check.ps1.
 set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${1:-$HOME/.local/bin}"
