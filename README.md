@@ -40,6 +40,19 @@ autorcode help           # 동작 확인
 - PATH에 없으면: `source ~/.bashrc` 또는 재로그인
 - 시스템 전체 설치: `sudo bash install.sh /usr/local/bin`
 
+### 업데이트 (터미널 한 명령)
+설치가 `git clone` + 심링크/셸이라, 업데이트는 저장소를 최신으로 당기는 것과 같습니다.
+```bash
+autorcode update            # 저장소를 최신으로 (git fetch + pull)
+autorcode update --check    # 할 일만 확인하고 적용하지 않음
+autorcode update --stash    # 로컬 변경이 있으면 임시 보관(stash) 후 당기고 복원
+```
+- `autormini update` 도 동일하게 동작합니다.
+- TUI 를 쓰고 있다면 `/update` 슬래시 명령(또는 `/update --check`)으로 같은 일을 할 수 있어요.
+- 이미 최신이면 아무것도 하지 않습니다. 로컬 커밋이 원격과 갈라져 있거나(detached·diverged)
+  git 저장소 밖에서 실행 중이면 안전을 위해 멈추고 수동 처리 방법을 알려줍니다.
+- **업데이트 뒤에는 켜둔 TUI/REPL 을 `exit` 후 다시 실행**해야 새 코드가 적용됩니다.
+
 ### 설치 후 확인 (doctor)
 ```bash
 autorcode doctor
@@ -347,7 +360,8 @@ autorcode run phi4 "파일 목록 봐" 2>progress.log
 | `/help` | 대화 명령 도움말 |
 
 **업데이트 전에 켜둔 REPL은 `exit` 후 다시 실행하세요.** 실행 중인 프로세스에
-새 코드와 도구 목록이 자동 반영되지는 않습니다. 대기 표시는 모델 로딩과 추론 중 어느
+새 코드와 도구 목록이 자동 반영되지는 않습니다. (저장소를 최신으로 당기는 건
+`autorcode update` 또는 `/update` 한 명령으로 — [설치 → 업데이트](#업데이트-터미널-한-명령) 참조) 대기 표시는 모델 로딩과 추론 중 어느
 단계인지 추측하지 않으며, 서버가 실제 응답을 보내기 전에는 '모델 응답 대기'로 표시합니다.
 
 ## 전체화면 TUI (autorcode tui)

@@ -16,7 +16,7 @@ import 하는 시점이 아니라 ``run_tui`` 호출 시점에 안내 메시지�
    Ctrl+V     텍스트 붙여넣기(여러 줄은 한 줄로 합침)
    /voice     음성방 참여 — 폰/PC 브라우저 마이크와 같은 대화(터미널은 자막·타이핑으로 참여)
    /duet      봇끼리 대화 — /duet <주제> 로 로이와 봇이 자동 대화(각자 다른 목소리), /duet stop 중단
-   슬래시     /help /model /sessions /theme /status /tools /clear /auto /approve /pause /resume /cancel /compact /copy /image /voice /duet /mini /quiet /todo /quit
+   슬래시     /help /model /sessions /theme /status /tools /clear /auto /approve /pause /resume /cancel /compact /copy /image /voice /duet /mini /update /quiet /todo /quit
 """
 import difflib
 import glob
@@ -1083,6 +1083,87 @@ def _build_app_classes():
                 self._notice(note, "ok")
             self.call_from_thread(done)
 
+        # ---- /update — 저장소에서 최신으로 갱신 (git pull) ----
+        def _update_cmd(self, rest):
+            if getattr(self, "_update_running", False):
+                self._notice("이미 /update 진행 중입니다", "warn")
+                return
+            check = ("--check" in rest) or rest.strip() in ("check", "-c")
+            stash = "--stash" in rest
+            self._update_running = True
+            if check:
+                self._notice("업데이트 확인 중… (git fetch)")
+            elif stash:
+                self._notice("업데이트 시작 — 로컬 변경은 stash 후 복원")
+            else:
+                self._notice("업데이트 시작 — git pull")
+            self._update_worker(check, stash)
+
+        @work(thread=True, exclusive=True, group="update")
+        def _update_worker(self, check, stash):
+            from harness import update as update_mod
+
+            def forward(msg):
+                self.call_from_thread(self._notice, str(msg))
+
+            try:
+                st = update_mod.status()
+                info = update_mod.apply_update(check_only=check, stash=stash,
+                                               on_line=forward, info=st)
+            except Exception as e:                      # 워커 예외로 UI 가 죽지 않게
+                self.call_from_thread(self._notice, f"업데이트 실패: {e}", "warn")
+                self.call_from_thread(setattr, self, "_update_running", False)
+                return
+            text, kind = self._update_summary(info, check)
+            self.call_from_thread(self._notice, text, kind)
+            self.call_from_thread(setattr, self, "_update_running", False)
+
+        def _update_summary(self, info, check):
+            """status/apply 결과를 TUI 공지 한 줄로."""
+            kind = info.get("kind")
+            if kind == "no-git":
+                return ("git 이 없어 자동 업데이트를 못 해요 — git 을 먼저 설치하세요 "
+                        "(apt install git / brew install git / git-scm.com)", "warn")
+            if kind == "not-a-repo":
+                return ("git 저장소 밖에서 실행 중 — 자동 업데이트는 git clone 설치만 지원해요",
+                        "warn")
+            if kind == "pip":
+                if check:
+                    return ("pip 설치분 — 업데이트는  python -m pip install -U autorcode", "warn")
+                if info.get("applied"):
+                    return ("pip 업그레이드 완료 — 종료 후 다시 실행하세요", "ok")
+                return ("pip 업그레이드 실패 — python -m pip install -U autorcode 를 직접 실행",
+                        "warn")
+            if kind == "detached":
+                return ("저장소가 detached HEAD — git checkout main 후 다시 시도", "warn")
+            if kind == "diverged":
+                return (f"로컬 커밋 {info.get('ahead', '?')}개와 원격이 갈라졌어요 — "
+                        "자동 병합하지 않아요 (git rebase 로 정리 후)", "warn")
+            if kind == "dirty":
+                return (f"로컬 변경이 있어 멈췄어요 — 저장하거나 /update --stash 로 임시보관 후 진행 "
+                        f"(버전 {info.get('version', '?')} · {info.get('behind', 0)}개 뒤)", "warn")
+            if kind == "error":
+                why = (info.get("error") or "").strip().replace("\n", " ")[:120]
+                return (f"업데이트 실패 — 네트워크/저장소 확인: {why}", "warn")
+            # ok
+            ver = info.get("version", "?")
+            behind = info.get("behind", 0)
+            if check:
+                if behind <= 0:
+                    return (f"이미 최신입니다 — 새 버전 없음 (버전 {ver})", "ok")
+                extra = " · 로컬 변경 있음(/update --stash 필요)" if info.get("dirty") else ""
+                return (f"새 버전 있음 — 원격 커밋 {behind}개 뒤{extra}. 적용: /update", "warn")
+            if info.get("result") == "up-to-date":
+                return (f"이미 최신입니다 (버전 {ver}) — 바뀐 것 없음", "ok")
+            txt = (f"업데이트 완료 — {info.get('new_version', ver)} "
+                   f"({info.get('head', '?')})")
+            if info.get("stash_conflict"):
+                txt += " · 로컬 변경 복원 실패: git stash list 확인"
+            elif info.get("dirty"):
+                txt += " · 로컬 변경 stash 후 복원함"
+            txt += " — exit 후 재실행하면 새 코드가 반영돼요"
+            return (txt, "ok")
+
         # ---- 슬래시 명령 ----
         def _slash(self, task):
             cmd = task.split()[0]
@@ -1163,6 +1244,8 @@ def _build_app_classes():
                 self._duet_cmd(rest)
             elif cmd == "/mini":
                 self._mini_cmd(rest)
+            elif cmd == "/update":
+                self._update_cmd(rest)
             elif cmd == "/quiet":
                 self._notice("TUI 는 --quiet 대신 카드 접기로 대체됩니다")
             elif cmd in ("/quit", "/exit"):
@@ -1727,6 +1810,7 @@ SLASH_HELP = {
     "/voice": "음성방 참여 on|off — 폰/PC 브라우저와 같은 대화",
     "/duet": "봇끼리 대화 시작 /duet <주제> · 중단 /duet stop",
     "/mini": "autormini — GPU/RAM/NVMe 자동 분산 35B MoE (/mini [모델])",
+    "/update": "저장소에서 최신으로 갱신 (/update --check 로 확인만, --stash 로 임시보관)",
     "/quit": "종료",
 }
 

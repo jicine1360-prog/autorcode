@@ -6,6 +6,7 @@
   autorcode chat model            # 도구 없는 단순 대화
   autorcode bot                   # 폰 비서 — 텔레그램 폴러(명령+승인)
   autorcode doctor                # 환경 자가진단
+  autorcode update [--check]      # 자기 업데이트 (저장소 git pull)
   autorcode help                  # 전체 치트시트
 """
 import argparse
@@ -24,6 +25,10 @@ sys.path.insert(0, os.path.dirname(_HERE))
 
 from harness import agent_core, approve, bot, config, llm, tools  # noqa: E402
 from harness.progress import Progress, short  # noqa: E402
+
+
+# 설치 진입점 — 콘솔 스크립트 autorcode / autormini 를 구분해 안내 문구에 쓴다.
+ENTRY = "autorcode"
 
 
 def _host() -> str:
@@ -225,6 +230,9 @@ HELP_TEXT = """autorcode — 모델 라우팅 + 도구 실행 에이전트 (로�
   autorcode chat phi4               도구 없는 단순 채팅
   autorcode tui [phi4]              전체화면 TUI (opencode 스타일, Textual)
   autorcode doctor                  서버/메모리/GPU 자가진단
+  autorcode update                  자기 업데이트 — 저장소를 최신으로 (git pull)
+  autorcode update --check          업데이트 가능 여부만 확인 (적용 안 함)
+  autorcode update --stash          로컬 변경 임시 보관 후 당기고 복원
 
 GPU 없이 즉시 사용 (OpenRouter — 모델명 '/' 포함)
   OPENROUTER_API_KEY=sk-or-... autorcode run deepseek/deepseek-chat-v3 "분석해"
@@ -237,14 +245,14 @@ GPU 없이 즉시 사용 (OpenRouter — 모델명 '/' 포함)
   진행은 stderr, 최종 답변은 stdout. 원시 추론이나 미완성 JSON은 표시하지 않음
   대화 중 /status /tools /steps on|off /details on|off /todo /help 사용 가능
   작업 폴더의 AGENTS.md · CLAUDE.md 는 시스템 프롬프트에 자동 로드 (~/.autorcode/AGENTS.md 공통)
-  업데이트 뒤에는 exit 후 다시 실행해야 새 기능이 적용됨
+  업데이트: autorcode update (--check 로 확인만) — 뒤에는 exit 후 재실행해야 새 기능 적용
 
 TUI 모드 (autorcode tui · Textual 필요: pip install 'autorcode[tui]')
   Enter 전송 · Ctrl+P 팔레트 · F2 모델 · F3 세션 · Ctrl+T 테마 · Ctrl+L 지우기
   Ctrl+G 그림 첨부(컬러 미리보기 + OCR) · Esc 작업 취소 · Ctrl+Q 종료
   /voice 음성방 — 폰/PC 브라우저 마이크와 같은 대화(터미널은 자막·타이핑 참여)
   /duet <주제> 봇끼리 대화 — 로이와 봇이 자동 티키타카 (중단 /duet stop)
-  슬래시: /help /model /sessions /theme /status /tools /clear /auto /pause /resume /cancel /compact /copy /image /voice /duet /todo /quit
+  슬래시: /help /model /sessions /theme /status /tools /clear /auto /pause /resume /cancel /compact /copy /image /voice /duet /update /todo /quit
   모델 선택기: ollama 설치분 + OpenAI 호환 서버(GET /v1/models)를 한 목록으로
     — 선택하면 그 서버 백엔드로 즉시 전환 (AGENT_BASE_URL 기본 서버 포함)
   도구 실행은 카드, 파일 편집은 diff, 승인은 모달로 표시
@@ -327,6 +335,14 @@ def cmd_doctor(_args):
 def cmd_report(_args):
     from harness import telegram
     return telegram.run_report()
+
+
+def cmd_update(args):
+    """autorcode / autormini 를 저장소에서 최신으로 당긴다 (git pull)."""
+    from harness import update as update_mod
+    return update_mod.run_cli(check_only=getattr(args, "check", False),
+                              stash=getattr(args, "stash", False),
+                              prog=ENTRY)
 
 
 def cmd_mcp(_args):
@@ -753,6 +769,11 @@ def main() -> int:
     p.add_argument("--chat", default=None, help="허용 chat id (토큰 직접 지정 시 필수)")
     p.add_argument("--verbose", action="store_true", help="진단 로그 출력")
     p.set_defaults(fn=cmd_bot)
+    p = sub.add_parser("update", help="자기 업데이트 — 저장소 git pull (--check 로 확인만)")
+    p.add_argument("--check", action="store_true", help="할 일만 보여주고 적용하지 않음")
+    p.add_argument("--stash", action="store_true",
+                   help="로컬 변경을 임시 보관(stash) 후 당기고 다시 복원")
+    p.set_defaults(fn=cmd_update)
     p = sub.add_parser("help", help="전체 치트시트")
     p.set_defaults(fn=cmd_help)
 
@@ -766,8 +787,11 @@ def main() -> int:
 
 def main_mini() -> int:
     """``autormini`` 콘솔 진입점 — 하위명령 없이 곧바로 mini 로."""
+    global ENTRY
+    ENTRY = "autormini"
     if not sys.argv[1:] or sys.argv[1] not in (
-            "run", "tui", "mini", "list", "chat", "doctor", "mcp", "report", "bot", "help"):
+            "run", "tui", "mini", "list", "chat", "doctor", "mcp", "report", "bot",
+            "update", "help"):
         sys.argv.insert(1, "mini")
     return main()
 
