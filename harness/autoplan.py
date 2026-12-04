@@ -100,13 +100,21 @@ def _nvidia_smi():
         [exe, "--query-gpu=name,memory.total,memory.used",
          "--format=csv,noheader,nounits"],
         capture_output=True, text=True, timeout=10)
-    line = (r.stdout or "").strip().splitlines()
-    if r.returncode != 0 or not line:
+    lines = (r.stdout or "").strip().splitlines()
+    if r.returncode != 0 or not lines:
         return None
-    f = [x.strip() for x in line[0].split(",")]
-    if len(f) < 3:
+    # 여러 장이면 ollama 가 계층을 나눠 올린다 — 예산도 전 카드 합산
+    cards = []
+    for ln in lines:
+        f = [x.strip() for x in ln.split(",")]
+        if len(f) < 3:
+            continue
+        cards.append((f[0], int(float(f[1])), int(float(f[2]))))
+    if not cards:
         return None
-    return "nvidia", f[0], int(float(f[1])), int(float(f[2]))
+    name = cards[0][0] if len(cards) == 1 else f"{cards[0][0]} ×{len(cards)}"
+    return ("nvidia", name,
+            sum(t for _, t, _ in cards), sum(u for _, _, u in cards))
 
 
 def _rocm_smi():
@@ -123,10 +131,12 @@ def _rocm_smi():
         if not isinstance(card, dict):
             continue
         for k, v in card.items():
-            if "Total" in k and "VRAM" in k:
-                total = max(total, int(float(v)))
-            if "Used" in k and "VRAM" in k:
-                used = max(used, int(float(v)))
+            # 멀티 GPU 는 합산 — 한 장만 세면 나머지 카드가 통째로 과소평가된다.
+            # 'VRAM Total Used Memory' 는 Used 쪽 키이기도 해서 Total 로 새면 안 된다
+            if "VRAM" in k and "Total" in k and "Used" not in k:
+                total += int(float(v))
+            elif "VRAM" in k and "Used" in k:
+                used += int(float(v))
     if not total:
         return None
     return "rocm", "AMD GPU", total >> 20, used >> 20

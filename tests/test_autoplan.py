@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 import urllib.error
@@ -119,6 +120,45 @@ class PlanTest(unittest.TestCase):
         """기본 타깃은 35B급 MoE — 후보 목록의 첫 항목."""
         self.assertEqual(CANDIDATES[0].name, "qwen3.6:35b")
         self.assertTrue(CANDIDATES[0].moe)
+
+
+class GpuDetectTest(unittest.TestCase):
+    """감지는 합산 — 5060Ti 두 장에서 한 장만 세면 1/3 이 억지로 CPU 에 간다."""
+
+    def _fake_run(self, stdout):
+        return mock.patch.object(
+            autoplan.subprocess, "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout, ""))
+
+    def test_two_nvidia_cards_summed(self):
+        with mock.patch.object(autoplan.shutil, "which",
+                               return_value="/usr/bin/nvidia-smi"), \
+             self._fake_run("NVIDIA GeForce RTX 5060 Ti, 16384, 5046\n"
+                            "NVIDIA GeForce RTX 5060 Ti, 16384, 5421\n"):
+            backend, name, total, used = autoplan._nvidia_smi()
+        self.assertEqual(backend, "nvidia")
+        self.assertEqual((total, used), (32768, 10467))
+        self.assertIn("×2", name)
+
+    def test_single_nvidia_card_plain(self):
+        with mock.patch.object(autoplan.shutil, "which",
+                               return_value="/usr/bin/nvidia-smi"), \
+             self._fake_run("NVIDIA GeForce RTX 4060, 8192, 800\n"):
+            _, name, total, used = autoplan._nvidia_smi()
+        self.assertEqual((total, used), (8192, 800))
+        self.assertNotIn("×", name)
+
+    def test_two_rocm_cards_summed(self):
+        payload = {"card0": {"VRAM Total Memory (B)": 16 * 2**30,
+                             "VRAM Total Used Memory (B)": 2**30},
+                   "card1": {"VRAM Total Memory (B)": 16 * 2**30,
+                             "VRAM Total Used Memory (B)": 2 * 2**30}}
+        with mock.patch.object(autoplan.shutil, "which",
+                               return_value="/usr/bin/rocm-smi"), \
+             self._fake_run(json.dumps(payload)):
+            backend, _, total, used = autoplan._rocm_smi()
+        self.assertEqual(backend, "rocm")
+        self.assertEqual((total, used), (32768, 3072))
 
 
 class InstalledTest(unittest.TestCase):
