@@ -258,11 +258,15 @@ def _spec_of(model: str) -> Optional[ModelSpec]:
         if s.name == model:
             return s
     # 카탈로그에 없는 태그 — '35b' 류 크기 힌트로 Q4 크기를 때려 맞춘다.
-    m = re.search(r"(\d+(?:\.\d+)?)b", model.lower())
+    lower = model.lower()
+    # 이름에 활성 파라미터 표기(-a3b 류)가 있으면 MoE로 본다 — 없으면 조밀 모델 가정
+    is_moe = bool(re.search(r"-a\d+(?:\.\d+)?b", lower))
+    m = re.search(r"(\d+(?:\.\d+)?)b", lower)
     if m:
         params = float(m.group(1)) * 1e9
-        return ModelSpec(model, layers=48, q4_gib=round(params * 0.58 / 2**30, 1))
-    return ModelSpec(model, layers=48, q4_gib=16.0)
+        return ModelSpec(model, layers=48, q4_gib=round(params * 0.58 / 2**30, 1),
+                         moe=is_moe)
+    return ModelSpec(model, layers=48, q4_gib=16.0, moe=is_moe)
 
 
 def _budget(hw: Hardware):
@@ -377,12 +381,32 @@ def _have(host: str, model: str) -> bool:
                for m in tags.get("models", []))
 
 
+def installed(host: str = HOST) -> list:
+    """ollama 에 설치된 모델 [(이름, GiB)] — 큰 순. 조회 실패면 빈 목록."""
+    try:
+        with urllib.request.urlopen(host + "/api/tags", timeout=5) as r:
+            tags = json.load(r)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for m in tags.get("models", []):
+        name = str(m.get("name", "")).strip()
+        if name:
+            out.append((name, (m.get("size") or 0) / 2**30))
+    out.sort(key=lambda t: -t[1])
+    return out
+
+
 def pull(model: str, host: str, on_line: Callable[[dict], None]):
     """모델 풀 — 진행 줄마다 on_line(status/total/completed dict) 콜백."""
     req = urllib.request.Request(
         host + "/api/pull", data=json.dumps({"name": model}).encode(),
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    try:
+        resp = urllib.request.urlopen(req, timeout=600)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"pull 요청 거부 ({model}): {_api_error(e)}") from e
+    with resp:
         for raw in resp:
             d = json.loads(raw)
             if d.get("error"):
@@ -390,28 +414,61 @@ def pull(model: str, host: str, on_line: Callable[[dict], None]):
             on_line(d)
 
 
+def _api_error(e: urllib.error.HTTPError) -> str:
+    try:
+        return str(json.loads(e.read()).get("error") or e.reason)
+    except (OSError, ValueError):
+        return str(e)
+
+
 def create_variant(base: str, num_gpu: int, num_ctx: int,
                    host: str = HOST, name: str = VARIANT) -> str:
-    """파라미터를 박은 변형 모델 생성(재생성 시 교체) — 계층 분배의 실제 적용 지점."""
+    """파라미터를 박은 변형 모델 생성(재생성 시 교체) — 계층 분배의 실제 적용 지점.
+
+    ollama 0.40+ 는 구조체(from/parameters)만 받고 modelfile 문자열을 무시한다;
+    그 이전 버전은 반대다. 두 지정을 순서대로 시도해 양쪽 모두와 붙인다.
+    """
     modelfile = (f"FROM {base}\n"
                  f"PARAMETER num_gpu {num_gpu}\n"
                  f"PARAMETER num_ctx {num_ctx}\n")
-    req = urllib.request.Request(
-        host + "/api/create", data=json.dumps(
-            {"model": name, "modelfile": modelfile, "stream": False}).encode(),
-        headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        d = json.load(resp)
-    if d.get("error"):
-        raise RuntimeError(f"변형 모델 생성 실패: {d['error']}")
-    return name
+    attempts = (
+        {"model": name, "from": base,
+         "parameters": {"num_gpu": num_gpu, "num_ctx": num_ctx}},
+        {"model": name, "modelfile": modelfile},
+    )
+    err = ""
+    for body in attempts:
+        req = urllib.request.Request(
+            host + "/api/create",
+            data=json.dumps({**body, "stream": False}).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                d = json.load(resp)
+        except urllib.error.HTTPError as e:
+            err = _api_error(e)
+            continue
+        except OSError as e:
+            err = str(e)
+            continue
+        if not d.get("error"):
+            return name
+        err = d["error"]
+    raise RuntimeError(f"변형 모델 생성 실패 ({base}): {err}")
 
 
 def setup(model: str = "", host: str = HOST,
-          on_line: Callable[[dict], None] = lambda d: None):
-    """전체 흐름: 감지 → 서버 기동 → 모델 확정/풀 → 변형 모델 생성. (Hardware, Plan)"""
+          on_line: Callable[[dict], None] = lambda d: None,
+          choose: Optional[Callable[[Hardware, list], str]] = None):
+    """전체 흐름: 감지 → 서버 기동 → 모델 확정(선택 시 choose 메뉴) → 풀 → 변형 생성.
+
+    choose 가 있고 model 이 비어 있으면 설치 목록을 골라 넘긴다 — 반환값이
+    모델명이면 그 모델, ""면 자동 선택으로 돌아간다.
+    """
     hw = detect()
     host, spawned = ensure_server(host)
+    if not model and choose is not None:
+        model = (choose(hw, installed(host)) or "").strip()
     plan = plan_for(hw, model)
     if not _have(host, plan.model):
         pull(plan.model, host, on_line)

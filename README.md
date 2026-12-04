@@ -417,11 +417,16 @@ Set-ExecutionPolicy -Scope Process Bypass -Force; .\install.ps1
 bash install.sh                    # 리눅스 / 윈도우 Git Bash
 ```
 ```bash
-autormini                        # 하드웨어 감지 → 모델 자동 선택 → TUI
-autormini qwen3.6:35b --yes      # 모델 지정 + 승인 자동
+autormini                        # 감지 → 모델 선택 메뉴 (Enter=자동 선택) → TUI
+autormini qwen3.6:35b --yes      # 모델 지정 + 승인 자동 (메뉴 생략)
 autorcode mini                   # 동일 (autorcode 하위명령)
-autorcode tui 에서 /mini          # 실행 중 TUI 에서 전환
+autorcode tui 에서 /mini          # 실행 중 TUI 에서 전환 (메뉴 없이 자동)
 ```
+
+모델 인자 없이 터미널에서 실행하면 **설치된 ollama 모델 + 후보 카탈로그**를 이
+기계 예산의 배치 계산(GPU 전체 / 분산 계층수 / NVMe 페이징 / 무리)과 함께 번호
+메뉴로 보여 준다 — 번호 입력, 모델명 직접 입력, Enter(=0) 자동 선택 모두 된다.
+`--yes`·파이프 실행·TUI `/mini` 는 메뉴 없이 자동 선택으로 간다.
 
 시작 시 GPU(VRAM)/RAM/NVMe 를 감지해 배치를 계산하고, 파라미터가 박힌 변형 모델
 `autormini` 를 ollama 에 생성한 뒤 TUI 로 진입한다. 상태바에 배치가 표시된다.

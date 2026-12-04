@@ -1,11 +1,15 @@
 """autoplan 플래너 순수 로직 테스트 — 감지/서버 통신 없이 plan 계산만 검증."""
+import io
+import json
 import os
 import sys
 import unittest
+import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from harness import autoplan  # noqa: E402
 from harness.autoplan import (  # noqa: E402
     CANDIDATES, Hardware, ModelSpec, Plan, _spec_of, plan_for, status_line,
 )
@@ -103,6 +107,114 @@ class PlanTest(unittest.TestCase):
         """기본 타깃은 35B급 MoE — 후보 목록의 첫 항목."""
         self.assertEqual(CANDIDATES[0].name, "qwen3.6:35b")
         self.assertTrue(CANDIDATES[0].moe)
+
+
+class InstalledTest(unittest.TestCase):
+    def _tags(self, payload):
+        fake = mock.MagicMock()
+        fake.__enter__ = mock.MagicMock(return_value=fake)
+        fake.__exit__ = mock.MagicMock(return_value=False)
+        fake.read.return_value = json.dumps(payload).encode()
+        return fake
+
+    def test_sorted_desc_blank_skipped(self):
+        payload = {"models": [
+            {"name": "qwen3:8b", "size": 5 * 2**30},
+            {"name": "heretic-ara:latest", "size": 16 * 2**30},
+            {"name": "  ", "size": 9}]}
+        with mock.patch("urllib.request.urlopen", return_value=self._tags(payload)):
+            got = autoplan.installed()
+        self.assertEqual([n for n, _ in got], ["heretic-ara:latest", "qwen3:8b"])
+        self.assertAlmostEqual(got[0][1], 16.0)
+
+    def test_failure_returns_empty(self):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError):
+            self.assertEqual(autoplan.installed(), [])
+
+
+class SetupChooseTest(unittest.TestCase):
+    """setup 의 choose 메뉴 훅 — 서버 통신 없이 목으로 연결만 검증."""
+
+    def setUp(self):
+        self.hw = hw()
+        for p in (
+            mock.patch.object(autoplan, "detect", return_value=self.hw),
+            mock.patch.object(autoplan, "ensure_server",
+                              return_value=("http://127.0.0.1:11434", False)),
+            mock.patch.object(autoplan, "installed",
+                              return_value=[("qwen3:8b", 5.2), ("qwen3:4b", 2.6)]),
+            mock.patch.object(autoplan, "_have", return_value=True),
+            mock.patch.object(autoplan, "create_variant", return_value="autormini"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        saved = os.environ.pop("AUTORMINI_MODEL", None)
+        self.addCleanup(lambda: saved is not None
+                        and os.environ.__setitem__("AUTORMINI_MODEL", saved))
+
+    def test_choose_selects_installed_model(self):
+        seen = {}
+
+        def choose(h, models):
+            seen["hw"], seen["models"] = h, models
+            return "qwen3:8b"
+
+        _, p = autoplan.setup(choose=choose)
+        self.assertEqual(p.model, "qwen3:8b")
+        self.assertIs(seen["hw"], self.hw)
+        self.assertEqual(seen["models"][0][0], "qwen3:8b")
+
+    def test_choose_empty_falls_back_auto(self):
+        _, p = autoplan.setup(choose=lambda h, m: "")
+        self.assertEqual(p.model, "qwen3.6:35b")   # hw() 기본 예산의 자동 선택
+
+    def test_choose_not_called_when_model_given(self):
+        def boom(h, m):
+            raise AssertionError("model 이 있으면 choose 는 호출되지 않는다")
+
+        _, p = autoplan.setup(model="qwen3:4b", choose=boom)
+        self.assertEqual(p.model, "qwen3:4b")
+
+    def test_no_choose_keeps_auto(self):
+        _, p = autoplan.setup()
+        self.assertEqual(p.model, "qwen3.6:35b")
+
+
+class CreateVariantTest(unittest.TestCase):
+    """0.40+ 구조체 / 이전 버전 modelfile — 둘 다 시도하는 생성 경로."""
+
+    def _reject(self, msg):
+        return urllib.error.HTTPError(
+            "http://x", 400, "Bad Request", {},
+            io.BytesIO(json.dumps({"error": msg}).encode()))
+
+    def test_new_form_then_modelfile_fallback(self):
+        bodies = []
+        ok = mock.MagicMock()
+        ok.__enter__ = mock.MagicMock(return_value=ok)
+        ok.__exit__ = mock.MagicMock(return_value=False)
+        ok.read.return_value = b'{"status":"success"}'
+
+        def fake(req, timeout=None):
+            bodies.append(json.loads(req.data))
+            if "modelfile" not in bodies[-1]:
+                raise self._reject("neither 'from' or 'files' was specified")
+            return ok
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake):
+            autoplan.create_variant("qwen3:8b", 10, 8192)
+        self.assertEqual(bodies[0]["from"], "qwen3:8b")
+        self.assertEqual(bodies[0]["parameters"],
+                         {"num_gpu": 10, "num_ctx": 8192})
+        self.assertIn("FROM qwen3:8b", bodies[1]["modelfile"])
+
+    def test_both_forms_fail_raises_runtime(self):
+        with mock.patch("urllib.request.urlopen",
+                        side_effect=lambda req, timeout=None:
+                        self._reject("boom")):
+            with self.assertRaises(RuntimeError) as cm:
+                autoplan.create_variant("x:1", 1, 1)
+        self.assertIn("boom", str(cm.exception))
 
 
 if __name__ == "__main__":

@@ -628,11 +628,54 @@ def cmd_tui(args) -> int:
     return tui.run(cfg, model=model)
 
 
+def _mini_menu(hw, models, read=_input):
+    """autormini 모델 선택 메뉴 — 설치 목록 + 카탈로그 후보를 이 기계 예산의
+    배치 계산과 함께 번호로 제시한다. 반환: 고른 모델명, Enter/미인식 시 "" (자동).
+    """
+    from harness import autoplan
+
+    entries, seen = [], set()
+    for name, gib in models:
+        # 임베딩 전용은 채팅에 못 쓴다 — 목록에서 뺀다
+        if name and name not in seen and not _EMBED_HINT.search(name):
+            entries.append((name, gib, True))
+            seen.add(name)
+    for spec in autoplan.CANDIDATES:
+        if spec.name not in seen:
+            entries.append((spec.name, spec.q4_gib, False))
+            seen.add(spec.name)
+    if not entries:
+        return ""
+    print("\n모델 선택 — 배치는 이 기계(VRAM·RAM·NVMe) 예산 기준:")
+    for i, (name, gib, have) in enumerate(entries, 1):
+        try:
+            p = autoplan.plan_for(hw, name)
+            lay = ("GPU 전체" if p.num_gpu >= p.layers
+                   else f"GPU {p.num_gpu}L + CPU {p.layers - p.num_gpu}L")
+            if p.paging:
+                lay += " · NVMe 페이징"
+        except RuntimeError:
+            lay = "이 예산엔 무리"
+        print(f"  {i:2d}. {name:<26} {gib:5.1f}G  "
+              f"{'설치됨' if have else '다운로드':<7} {lay}")
+    print("   0. 자동 선택 (권장)")
+    raw = read("선택 [0]: ").strip()
+    if raw.isdigit() and 1 <= int(raw) <= len(entries):
+        return entries[int(raw) - 1][0]
+    if ":" in raw or any(raw == n for n, _, _ in entries):
+        return raw          # 직접 모델명 입력 — 없으면 setup 이 받는 때까지 처리
+    if raw and raw.lower() not in ("0", "a", "auto"):
+        print(f"  '{raw}' 을 알아듣지 못해 자동 선택합니다")
+    return ""
+
+
 def cmd_mini(args) -> int:
     """autormini — GPU/RAM/NVMe 를 감지해 35B급 MoE 를 자동 분산으로 띄운 뒤 TUI.
 
     16GB 이하 GPU PC 대상: 어텐션+KV 는 GPU, 전문가 웨이트는 RAM, 부족분은
     NVMe 페이지인(mmap). 배치 계산은 harness.autoplan, TUI 는 그대로 cmd_tui.
+    모델 인자 없이 인터랙티브 실행 시 설치 모델/후보 선택 메뉴를 띄운다
+    (Enter=자동). --yes·파이프 실행·TUI /mini 는 메뉴 없이 자동.
     """
     from harness import autoplan
 
@@ -645,8 +688,13 @@ def cmd_mini(args) -> int:
             sys.stdout.write(f"\r  {str(d['status'])[:76]}   ")
             sys.stdout.flush()
 
+    chooser = None
+    if (not (getattr(args, "model", "") or "")
+            and not getattr(args, "yes", False) and sys.stdin.isatty()):
+        chooser = _mini_menu
     try:
-        hw, plan = autoplan.setup(getattr(args, "model", "") or None, on_line=_line)
+        hw, plan = autoplan.setup(getattr(args, "model", "") or None,
+                                  on_line=_line, choose=chooser)
     except RuntimeError as e:
         raise SystemExit(f"[오류] {e}")
     print("\n" + autoplan.status_line(hw, plan))
@@ -732,8 +780,9 @@ def main() -> int:
     p.set_defaults(fn=cmd_tui, cmd="tui")
 
     p = sub.add_parser("mini", help="autormini — GPU/RAM/NVMe 감지 후 35B급 MoE 자동 분산 TUI")
-    p.add_argument("model", nargs="?", default="", help="ollama 모델명 (생략 시 하드웨어에 맞춰 자동 선택)")
-    p.add_argument("--yes", action="store_true", help="승인 자동 (모달 건너뜀)")
+    p.add_argument("model", nargs="?", default="",
+                   help="ollama 모델명 (생략 시 설치 모델 선택 메뉴 → Enter=자동)")
+    p.add_argument("--yes", action="store_true", help="승인 자동 (모달·모델 메뉴 건너뜀)")
     p.add_argument("--approve", choices=("auto", "telegram", "tty", "deny"), default="auto",
                    help="승인 경로 (TUI 는 자체 모달 사용 — deny 면 전부 거부)")
     p.add_argument("--auto", action="store_true", help="자율 모드 — 파괴적 명령만 승인")
