@@ -98,6 +98,18 @@ class PlanTest(unittest.TestCase):
         self.assertGreater(s.q4_gib, 15)     # 35B × 0.58B/param ≈ 19GiB
         self.assertLess(s.q4_gib, 25)
 
+    def test_live_meta_replaces_estimates(self):
+        # heretic-ara 사고: 추정 48L 로 num_gpu 를 주면 실레이어 65 중
+        # 1/3 이 CPU 에 남아 첫 응답이 100초를 먹는다. 실측이 들어오면 그 기준.
+        h = hw(vram=8192, ram=32768, ram_avail=16384)
+        p48 = plan_for(h, "heretic-ara:latest")
+        p65 = plan_for(h, "heretic-ara:latest", layers=65, size_gib=16.0)
+        self.assertEqual((p48.layers, p48.num_gpu), (48, p48.num_gpu))
+        self.assertEqual(p65.layers, 65)
+        self.assertEqual(p65.model_gib, 16.0)
+        self.assertGreater(p65.num_gpu, p48.num_gpu)   # 같은 예산, 레이어 기준이 정확해짐
+        self.assertLess(p65.num_gpu, 65)               # 8G VRAM 에 65L 전부 못 들어간다
+
     def test_status_line_has_layout(self):
         line = status_line(hw(), plan_for(hw(), "qwen3.6:35b"))
         for token in ("qwen3.6:35b", "GPU", "RAM", "NVMe ✓"):
@@ -144,6 +156,7 @@ class SetupChooseTest(unittest.TestCase):
             mock.patch.object(autoplan, "installed",
                               return_value=[("qwen3:8b", 5.2), ("qwen3:4b", 2.6)]),
             mock.patch.object(autoplan, "_have", return_value=True),
+            mock.patch.object(autoplan, "_layers_of", return_value=0),
             mock.patch.object(autoplan, "create_variant", return_value="autormini"),
         ):
             p.start()
@@ -178,6 +191,40 @@ class SetupChooseTest(unittest.TestCase):
     def test_no_choose_keeps_auto(self):
         _, p = autoplan.setup()
         self.assertEqual(p.model, "qwen3.6:35b")
+
+    def test_installed_replanned_with_live_meta(self):
+        # 설치 모델은 실측 blob·실레이어로 배치 재계산 — heretic-ara 사고 재발 방지
+        with mock.patch.object(
+                autoplan, "installed",
+                return_value=[("heretic-ara:latest", 16.0)]), \
+             mock.patch.object(autoplan, "_layers_of", return_value=65):
+            _, p = autoplan.setup(choose=lambda h, m: "heretic-ara:latest")
+        self.assertEqual(p.model, "heretic-ara:latest")
+        self.assertEqual(p.layers, 65)
+        self.assertEqual(p.model_gib, 16.0)
+
+
+class LayersOfTest(unittest.TestCase):
+    @staticmethod
+    def _resp(payload):
+        m = mock.MagicMock()
+        m.__enter__ = mock.MagicMock(return_value=m)
+        m.__exit__ = mock.MagicMock(return_value=False)
+        m.read.return_value = json.dumps(payload).encode()
+        return m
+
+    def test_block_count_found(self):
+        r = self._resp({"model_info": {"general.architecture": "qwen35",
+                                       "qwen35.block_count": 65}})
+        with mock.patch("urllib.request.urlopen", return_value=r):
+            self.assertEqual(autoplan._layers_of("http://h", "x"), 65)
+
+    def test_missing_meta_or_dead_server_is_zero(self):
+        with mock.patch("urllib.request.urlopen",
+                        return_value=self._resp({"model_info": {}})):
+            self.assertEqual(autoplan._layers_of("http://h", "x"), 0)
+        with mock.patch("urllib.request.urlopen", side_effect=OSError):
+            self.assertEqual(autoplan._layers_of("http://h", "x"), 0)
 
 
 class CreateVariantTest(unittest.TestCase):

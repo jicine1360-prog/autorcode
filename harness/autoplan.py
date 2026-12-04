@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import time
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").replace("0.0.0.0", "127.0.0.1")
@@ -276,13 +276,22 @@ def _budget(hw: Hardware):
     return vram, ram
 
 
-def plan_for(hw: Hardware, model: str = "") -> Plan:
-    """모델 확정 + 계층 분배 계산. 배치 불가(저장소 없음)면 RuntimeError."""
+def plan_for(hw: Hardware, model: str = "", layers: int = 0,
+             size_gib: float = 0.0) -> Plan:
+    """모델 확정 + 계층 분배 계산. 배치 불가(저장소 없음)면 RuntimeError.
+
+    layers/size_gib 은 /api/show·/api/tags 실측값 — 있으면 이름 힌트 추정
+    (48L· 크기 때려맞추기)을 대체한다. heretic-ara(실제 65L)를 48L로 보다
+    GPU 오프로드 비율을 그르는 사고의 재발 방지.
+    """
     model = model or os.getenv("AUTORMINI_MODEL", "")
     vram_budget_mib, ram_budget_gib = _budget(hw)
 
     if model:
         spec = _spec_of(model)
+        if layers or size_gib:
+            spec = replace(spec, layers=layers or spec.layers,
+                           q4_gib=size_gib or spec.q4_gib)
         chosen, paging = spec, spec.q4_gib > vram_budget_mib / 1024 + ram_budget_gib
         if paging and not hw.nvme:
             need = spec.q4_gib - vram_budget_mib / 1024 - ram_budget_gib
@@ -397,6 +406,23 @@ def installed(host: str = HOST) -> list:
     return out
 
 
+def _layers_of(host: str, model: str) -> int:
+    """GGUF 메타의 실레이어 수(block_count). 모르면 0 — 추정치로 버틴다."""
+    try:
+        req = urllib.request.Request(
+            host + "/api/show",
+            data=json.dumps({"model": model}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            info = json.load(r).get("model_info") or {}
+    except (OSError, ValueError):
+        return 0
+    for k, v in info.items():
+        if k.endswith(".block_count") and isinstance(v, int) and v > 0:
+            return v
+    return 0
+
+
 def pull(model: str, host: str, on_line: Callable[[dict], None]):
     """모델 풀 — 진행 줄마다 on_line(status/total/completed dict) 콜백."""
     req = urllib.request.Request(
@@ -467,10 +493,19 @@ def setup(model: str = "", host: str = HOST,
     """
     hw = detect()
     host, spawned = ensure_server(host)
+    models = installed(host)
     if not model and choose is not None:
-        model = (choose(hw, installed(host)) or "").strip()
+        model = (choose(hw, models) or "").strip()
     plan = plan_for(hw, model)
-    if not _have(host, plan.model):
+    inst_gib = dict(models)
+    gib = (inst_gib.get(plan.model) or inst_gib.get(plan.model + ":latest")
+           or 0.0)
+    if gib:
+        # 설치된 모델 — 실제 blob 크기·실제 레이어 수로 배치를 다시 계산한다.
+        # 추정 48L 로 num_gpu 를 정하면 65L 모델은 1/3 이 CPU 에 남는다.
+        plan = plan_for(hw, plan.model, layers=_layers_of(host, plan.model),
+                        size_gib=gib)
+    elif not _have(host, plan.model):
         pull(plan.model, host, on_line)
     plan.variant = create_variant(plan.model, plan.num_gpu, plan.num_ctx, host)
     plan.base_url = host + "/v1"

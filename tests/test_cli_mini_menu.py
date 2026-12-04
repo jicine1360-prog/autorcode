@@ -4,10 +4,11 @@ import io
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from harness import cli  # noqa: E402
+from harness import autoplan, cli  # noqa: E402
 from harness.autoplan import Hardware  # noqa: E402
 
 
@@ -28,6 +29,12 @@ def choose(raw):
 
 
 class MiniMenuTest(unittest.TestCase):
+    def setUp(self):
+        # 실레이어 조회(/api/show) 없이 추정 배치로 — 기기에 따라 달라지지 않게
+        p = mock.patch.object(autoplan, "_layers_of", return_value=0)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_number_picks_installed(self):
         got, txt = choose("1")
         self.assertEqual(got, "heretic-ara:latest")

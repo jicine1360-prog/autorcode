@@ -649,7 +649,10 @@ def _mini_menu(hw, models, read=_input):
     print("\n모델 선택 — 배치는 이 기계(VRAM·RAM·NVMe) 예산 기준:")
     for i, (name, gib, have) in enumerate(entries, 1):
         try:
-            p = autoplan.plan_for(hw, name)
+            # 설치된 모델은 실레이어·실제 크기로 계산 — 추정치 배치는 오해를 준다
+            live = ({"layers": autoplan._layers_of(autoplan.HOST, name),
+                     "size_gib": gib} if have else {})
+            p = autoplan.plan_for(hw, name, **live)
             lay = ("GPU 전체" if p.num_gpu >= p.layers
                    else f"GPU {p.num_gpu}L + CPU {p.layers - p.num_gpu}L")
             if p.paging:
