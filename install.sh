@@ -49,8 +49,10 @@ if [ "$IS_WIN" = 1 ]; then
   printf '@echo off\r\n"%s" "%s" %%*\r\n' "$PYEXE" "$CLIPY"  > "$BIN/autorcode.cmd"
   printf '@echo off\r\n"%s" "%s" mini %%*\r\n' "$PYEXE" "$CLIPY" > "$BIN/autormini.cmd"
   ln -sf "$SRC/harness/cli.py" "$BIN/autorcode" 2>/dev/null || true  # Git Bash 용
+  ln -sf "$SRC/harness/cli.py" "$BIN/autormini" 2>/dev/null || true
 else
   ln -sf "$SRC/harness/cli.py" "$BIN/autorcode"
+  ln -sf "$SRC/harness/cli.py" "$BIN/autormini"
 fi
 
 # 3) 설치 검증 (등록된 실행 파일로 실제 실행)
@@ -63,9 +65,9 @@ if [ "$IS_WIN" = 1 ]; then
     exit 1
   fi
 else
-  if ! "$BIN/autorcode" help >/dev/null 2>&1; then
+  if ! "$BIN/autorcode" help >/dev/null 2>&1 || ! "$BIN/autormini" --help >/dev/null 2>&1; then
     echo "[오류] 설치 후 실행 검증 실패 — 다음으로 원인 확인:"
-    echo "  $BIN/autorcode help"
+    echo "  $BIN/autorcode help && $BIN/autormini --help"
     exit 1
   fi
 fi
@@ -81,7 +83,7 @@ if [ "$IS_WIN" = 1 ]; then
   esac
 else
   case ":$PATH:" in
-    *":$BIN:"*) echo "바로 사용 가능 →  autorcode help / autorcode run phi4 '파일 목록 봐'" ;;
+    *":$BIN:"*) echo "바로 사용 가능 →  autorcode help / autormini" ;;
     *) echo "PATH 등록 후 사용:"
        for rc in ~/.bashrc ~/.zshrc; do [ -f "$rc" ] && { grep -q "$BIN" "$rc" || echo "export PATH=\"\$PATH:$BIN\"" >> "$rc"; echo "  $rc 에 추가함 (재로그인 또는 source)"; }; done ;;
   esac

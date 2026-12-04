@@ -687,7 +687,7 @@ def cmd_bot(args) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="autorcode", description=__doc__,
+    ap = argparse.ArgumentParser(prog=ENTRY, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -791,10 +791,12 @@ def main_mini() -> int:
     ENTRY = "autormini"
     if not sys.argv[1:] or sys.argv[1] not in (
             "run", "tui", "mini", "list", "chat", "doctor", "mcp", "report", "bot",
-            "update", "help"):
+            "update", "help", "-h", "--help"):
         sys.argv.insert(1, "mini")
     return main()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # ``autormini`` 심볼릭 링크로 불리면 하위명령 없이 곧바로 mini 로.
+    _name = os.path.basename(sys.argv[0]).split(".")[0]
+    sys.exit(main_mini() if _name == "autormini" else main())
