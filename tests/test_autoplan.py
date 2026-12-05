@@ -39,10 +39,12 @@ class PlanTest(unittest.TestCase):
         self.assertLess(p.model_gib,
                         (8192 - 600 - 1200) / 1024 + 8192 / 1024 * 0.6 + 0.01)
 
-    def test_no_nvme_no_fit_raises(self):
-        """아무 후보도 안 담기고 NVMe 도 없으면 명확히 실패 (4B 도 안 담는 극단 구성)."""
-        with self.assertRaises(RuntimeError):
-            plan_for(hw(vram=0, ram=8192, ram_avail=3000, nvme=False))
+    def test_no_nvme_extreme_still_pages(self):
+        """NVMe 없고 예산 초과라도 실패시키지 않는다 — 최소 모델로 페이지인.
+        (NVMe 게이트 해제: 대표님 지시 — 없는 저장소를 전제하면 안 된다)"""
+        p = plan_for(hw(vram=0, ram=8192, ram_avail=3000, nvme=False))
+        self.assertEqual(p.model, "qwen3:4b")
+        self.assertTrue(p.paging)
 
     def test_gpu_free_8gb_ram_picks_4b(self):
         """GPU 없이 8GB RAM PC → qwen3:4b 로 폴백 — 도구 호출 에이전트는 그대로."""
@@ -68,10 +70,12 @@ class PlanTest(unittest.TestCase):
         p = plan_for(hw(), "qwen3.6:35b")
         self.assertEqual(p.model, "qwen3.6:35b")
 
-    def test_requested_oversize_without_nvme_raises(self):
-        with self.assertRaises(RuntimeError):
-            plan_for(hw(vram=4096, ram=8192, ram_avail=2000, nvme=False),
+    def test_requested_oversize_without_nvme_pages(self):
+        """NVMe 없이 큰 모델 지정 → 실패가 아니라 페이지인으로 감 (SATA 경고만 붙음).
+        ( sehane 실측: NVMe 없어도 RAM 페이지인으로 8.24 tok/s 서빙 성공)"""
+        p = plan_for(hw(vram=4096, ram=8192, ram_avail=2000, nvme=False),
                      "qwen3.6:35b")
+        self.assertTrue(p.paging)
 
     def test_num_gpu_env_override(self):
         with mock.patch.dict(os.environ, {"AUTORMINI_NUM_GPU": "10"}):
@@ -116,9 +120,9 @@ class PlanTest(unittest.TestCase):
         for token in ("qwen3.6:35b", "GPU", "RAM", "NVMe ✓"):
             self.assertIn(token, line)
 
-    def test_default_candidate_is_35b(self):
-        """기본 타깃은 35B급 MoE — 후보 목록의 첫 항목."""
-        self.assertEqual(CANDIDATES[0].name, "qwen3.6:35b")
+    def test_default_candidate_is_moe(self):
+        """기본 타깃은 최신 35B급 MoE — 후보 목록의 첫 항목."""
+        self.assertEqual(CANDIDATES[0].name, "qwen4-35b")
         self.assertTrue(CANDIDATES[0].moe)
 
 
@@ -219,7 +223,8 @@ class SetupChooseTest(unittest.TestCase):
 
     def test_choose_empty_falls_back_auto(self):
         _, p = autoplan.setup(choose=lambda h, m: "")
-        self.assertEqual(p.model, "qwen3.6:35b")   # hw() 기본 예산의 자동 선택
+        # 설치 우선(auto): 목 기준 총 예산 내 최대 설치모델 qwen4-35b
+        self.assertEqual(p.model, "qwen4-35b")
 
     def test_choose_not_called_when_model_given(self):
         def boom(h, m):
@@ -230,7 +235,7 @@ class SetupChooseTest(unittest.TestCase):
 
     def test_no_choose_keeps_auto(self):
         _, p = autoplan.setup()
-        self.assertEqual(p.model, "qwen3.6:35b")
+        self.assertEqual(p.model, "qwen4-35b")
 
     def test_installed_replanned_with_live_meta(self):
         # 설치 모델은 실측 blob·실레이어로 배치 재계산 — heretic-ara 사고 재발 방지

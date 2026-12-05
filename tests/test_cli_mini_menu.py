@@ -48,8 +48,9 @@ class MiniMenuTest(unittest.TestCase):
     def test_catalog_candidates_follow_installed(self):
         # 설치 2개 뒤 카탈로그 후보 — 설치된 qwen3:8b 는 중복 제외
         self.assertEqual(choose("2")[0], "qwen3:8b")
-        self.assertEqual(choose("3")[0], "qwen3.6:35b")
-        self.assertEqual(choose("4")[0], "qwen3:30b-a3b")
+        self.assertEqual(choose("3")[0], "qwen4-35b")
+        self.assertEqual(choose("4")[0], "qwen3.6:35b")
+        self.assertEqual(choose("5")[0], "qwen3:30b-a3b")
 
     def test_enter_and_zero_auto(self):
         self.assertEqual(choose("")[0], "")
@@ -63,14 +64,18 @@ class MiniMenuTest(unittest.TestCase):
         self.assertEqual(choose("banana")[0], "")
 
     def test_unfit_model_marked(self):
-        """VRAM 2GB 기계엔 35B 후보가 '무리'로 표시돼야 고를 때 손해가 없다."""
+        """VRAM 2GB 기계엔 큰 후보가 '무리' 배제가 아니라 페이지인 배치로 표시된다.
+        (NVMe 게이트 해제 후 설계 — 느려도 돌아가는 길을 보여주는 게 우선)"""
         tiny = Hardware(os_name="windows", gpu_backend="nvidia", gpu_name="GT 710",
                         vram_total_mib=2048, vram_used_mib=500,
                         ram_total_mib=8192, ram_avail_mib=5120, nvme=False)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             cli._mini_menu(tiny, [], read=lambda p: "")
-        self.assertIn("무리", out.getvalue())
+        txt = out.getvalue()
+        self.assertIn("페이징", txt)
+        self.assertIn("GPU 0L", txt)
+        self.assertNotIn("무리", txt)
 
 
 if __name__ == "__main__":

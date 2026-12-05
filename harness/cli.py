@@ -656,7 +656,7 @@ def _mini_menu(hw, models, read=_input):
             lay = ("GPU 전체" if p.num_gpu >= p.layers
                    else f"GPU {p.num_gpu}L + CPU {p.layers - p.num_gpu}L")
             if p.paging:
-                lay += " · NVMe 페이징"
+                lay += " · NVMe 페이징" if hw.nvme else " · 디스크 페이징"
         except RuntimeError:
             lay = "이 예산엔 무리"
         print(f"  {i:2d}. {name:<26} {gib:5.1f}G  "
