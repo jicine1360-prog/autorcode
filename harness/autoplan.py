@@ -41,6 +41,9 @@ class ModelSpec:
     moe: bool = True
 
 CANDIDATES = (
+    # Qwen4-35B-A3B (qwen4exp MoE, DSA indexer, NextN) — UD Q4_K_XL 36GB.
+    # 41L 실측. Ollama용 pre-tokenizer는 qwen2로 패치된 GGUF에서섭입 필수.
+    ModelSpec("qwen4-35b", layers=41, q4_gib=33.6),
     ModelSpec("qwen3.6:35b", layers=48, q4_gib=21.0),
     ModelSpec("qwen3:30b-a3b", layers=48, q4_gib=18.5),
     ModelSpec("gpt-oss:20b", layers=24, q4_gib=13.0),
@@ -296,6 +299,29 @@ def plan_for(hw: Hardware, model: str = "", layers: int = 0,
     """
     model = model or os.getenv("AUTORMINI_MODEL", "")
     vram_budget_mib, ram_budget_gib = _budget(hw)
+    # 이미 Ollama 에 설치된 모델은 배치를 Ollama 가 관리한다 — 상주분이
+    # '여유 메모리'를 깎아 자기 자신을 예산에서 거부하는 루프가 된다.
+    # 설치된 모델은 총 용량 기준으로 예산을 환산한다.
+    installed = bool(model) and _have(HOST, model)
+    if installed:
+        vram_budget_mib = max(vram_budget_mib,
+                              hw.vram_total_mib - _VRAM_RESERVE_MIB)
+        ram_budget_gib = max(ram_budget_gib,
+                             hw.ram_total_mib / 1024 * _RAM_FRACTION)
+    if not model:
+        # 자동 선택도 같은 원칙: 이미 설치된 모델은 '여유'가 아니라 총용량
+        # 예산으로 본다. 지금 로드된 자기 변형이 여유를 깎는다고 설치된
+        # 모델을 못 고르게 하면, 결국 콜드 풀로 새 모델을 끌어오는 자해가
+        # 된다 (sehane: warm autormini 덕분에 qwen3:30b-a3b 를 받으러 간 사고).
+        cap_vram = (hw.vram_total_mib - _VRAM_RESERVE_MIB) / 1024
+        cap_ram = hw.ram_total_mib / 1024 * _RAM_FRACTION
+        for spec in CANDIDATES:
+            if spec.q4_gib <= cap_vram + cap_ram and _have(HOST, spec.name):
+                model = spec.name
+                installed = True
+                vram_budget_mib = max(vram_budget_mib, cap_vram * 1024)
+                ram_budget_gib = max(ram_budget_gib, cap_ram)
+                break
 
     if model:
         spec = _spec_of(model)
@@ -303,12 +329,6 @@ def plan_for(hw: Hardware, model: str = "", layers: int = 0,
             spec = replace(spec, layers=layers or spec.layers,
                            q4_gib=size_gib or spec.q4_gib)
         chosen, paging = spec, spec.q4_gib > vram_budget_mib / 1024 + ram_budget_gib
-        if paging and not hw.nvme:
-            need = spec.q4_gib - vram_budget_mib / 1024 - ram_budget_gib
-            raise RuntimeError(
-                f"{model} 은 VRAM+RAM 예산({vram_budget_mib/1024:.1f}+{ram_budget_gib:.0f}GiB)에 "
-                f"안 들어간다({spec.q4_gib:.0f}GiB, 부족 {need:.0f}GiB). NVMe 가 없어 페이지인도 불가 — "
-                "더 작은 모델을 지정하거나 AUTORMINI_MODEL 로 다른 태그를 쓰자")
     else:
         chosen, paging = None, False
         for spec in CANDIDATES:
@@ -316,15 +336,14 @@ def plan_for(hw: Hardware, model: str = "", layers: int = 0,
                 chosen = spec
                 break
         if chosen is None:
-            if not hw.nvme:
-                raise RuntimeError(
-                    f"VRAM+RAM 예산({vram_budget_mib/1024:.1f}+{ram_budget_gib:.0f}GiB)에 "
-                    "후보 모델 중 들어가는 게 없고 NVMe 도 없다 — RAM 증설 또는 더 작은 모델 수동 지정")
-            chosen, paging = CANDIDATES[-1], True   # 최소 모델도 안 담기면 NVMe 페이지인이라도
+            chosen, paging = CANDIDATES[-1], True   # 최소 모델도 안 담기면 페이지인이라도
 
     notes = []
     if paging:
-        notes.append("RAM 예산 부족분은 NVMe 페이지인으로 감당 — 첫 응답·콜드 전문가는 느리다")
+        # 페이지인은 모델 파일이 놓인 모든 블록디바이스에서 가능 — NVMe 여부가
+        # 가능/불가를 가르는 게 아니라 속도를 가른다. 없는 걸 게이트로 쓰지 말 것.
+        slow = "" if hw.nvme else " (NVMe 도 없다 — SATA 페이지인은 더 느리다)"
+        notes.append("RAM 예산 부족분은 디스크 페이지인으로 감당 — 첫 응답·콜드 전문가는 느리다" + slow)
     if not paging and chosen.moe:
         notes.append("MoE 전문가 웨이트는 RAM, 어텐션·KV 는 GPU 중심으로 배치된다")
 
@@ -334,6 +353,13 @@ def plan_for(hw: Hardware, model: str = "", layers: int = 0,
     num_gpu_env = os.getenv("AUTORMINI_NUM_GPU", "")
     if num_gpu_env.isdigit():
         num_gpu = min(int(num_gpu_env), chosen.layers)
+    elif installed and chosen.moe:
+        # MoE 배치는 Ollama 에게 맡긴다 — 어텐션·KV 는 GPU, 콜드 전문가는
+        # CPU mmap 으로 스스로 쪼갠다. num_gpu 를 박으면 전문가 웨이트까지
+        # VRAM 에 욱여넣어 로드 자체가 OOM/hang 한다 (sehane 5060Ti×2 실측).
+        # None = 변형 모델에 num_gpu 를 쓰지 않는다.
+        num_gpu = None
+        notes.append("MoE 계층 분배는 Ollama 자동 — 전문가 웨이트는 CPU mmap 으로 빠진다")
     else:
         # KV 캐시 대략치(GiB) — 계층 48·GQA 8 기준 ~2KB/토큰 상한
         kv_gib = num_ctx * 2048 / 2**30
@@ -342,7 +368,8 @@ def plan_for(hw: Hardware, model: str = "", layers: int = 0,
     if hw.vram_total_mib <= 0:
         num_gpu = 0
         notes.append("GPU 미감지 — 순수 CPU+RAM(mmap) 모드로 실행")
-    num_gpu = max(0, min(num_gpu, chosen.layers))
+    if num_gpu is not None:
+        num_gpu = max(0, min(num_gpu, chosen.layers))
 
     return Plan(model=chosen.name, layers=chosen.layers, num_gpu=num_gpu,
                 num_ctx=num_ctx, model_gib=chosen.q4_gib, paging=paging,
@@ -354,7 +381,12 @@ def status_line(hw: Hardware, plan: Plan) -> str:
         return f"{mib/1024:.0f}"
     gpu = (f"GPU {gib(hw.vram_total_mib - hw.vram_used_mib)}/"
            f"{gib(hw.vram_total_mib)}G" if hw.vram_total_mib else "GPU —")
-    return (f"{plan.model} GPU{plan.num_gpu}L/CPU{plan.layers - plan.num_gpu}L · "
+    if plan.num_gpu is None:
+        split = f"{plan.model} GPU auto(Ollama 분배) {plan.layers}L · "
+    else:
+        split = (f"{plan.model} GPU{plan.num_gpu}L/"
+                 f"CPU{plan.layers - plan.num_gpu}L · ")
+    return (split +
             f"{gpu} · RAM {gib(hw.ram_total_mib - hw.ram_avail_mib)}/"
             f"{gib(hw.ram_total_mib)}G · NVMe {'✓' if hw.nvme else '—'}"
             + (" · NVMe페이징" if plan.paging else ""))
@@ -464,12 +496,15 @@ def create_variant(base: str, num_gpu: int, num_ctx: int,
     ollama 0.40+ 는 구조체(from/parameters)만 받고 modelfile 문자열을 무시한다;
     그 이전 버전은 반대다. 두 지정을 순서대로 시도해 양쪽 모두와 붙인다.
     """
-    modelfile = (f"FROM {base}\n"
-                 f"PARAMETER num_gpu {num_gpu}\n"
-                 f"PARAMETER num_ctx {num_ctx}\n")
+    modelfile = f"FROM {base}\n"
+    params = {"num_ctx": num_ctx}
+    if num_gpu is not None:
+        # None = num_gpu 를 박지 않는다 — MoE 를 Ollama 자동 분배에 맡긴다.
+        modelfile += f"PARAMETER num_gpu {num_gpu}\n"
+        params["num_gpu"] = num_gpu
+    modelfile += f"PARAMETER num_ctx {num_ctx}\n"
     attempts = (
-        {"model": name, "from": base,
-         "parameters": {"num_gpu": num_gpu, "num_ctx": num_ctx}},
+        {"model": name, "from": base, "parameters": params},
         {"model": name, "modelfile": modelfile},
     )
     err = ""
@@ -521,7 +556,31 @@ def setup(model: str = "", host: str = HOST,
     plan.base_url = host + "/v1"
     if spawned:
         plan.notes.append("ollama 데몬이 꺼져 있어 새로 띄웠다")
+    warm(plan.variant, host, plan.num_ctx)
     return hw, plan
+
+
+def warm(model: str, host: str = HOST, num_ctx: int = 8192,
+         keep_alive: str = "") -> None:
+    """변형을 여기서 다 태워둔다 — 첫 채팅이 콜드 로드(35B MoE 는 5분+)와
+    동시에 터지면 agent 의 120초 호출 타임아웃이 먼저 죽는다. 이 함수가
+    로드를 setup 안에서 끝내므로 채팅은 항상 웜 모델부터 시작한다.
+    로드 대기는 AUTORMINI_LOAD_TIMEOUT(초, 기본 1800)."""
+    keep_alive = (keep_alive or os.getenv("AUTORMINI_KEEPALIVE", "60m")
+                  or "60m")
+    wait = float(os.getenv("AUTORMINI_LOAD_TIMEOUT", "1800") or 1800)
+    body = {"model": model,
+            "messages": [{"role": "user", "content": "ㅇ"}],
+            "stream": False, "keep_alive": keep_alive,
+            "options": {"num_ctx": num_ctx, "num_predict": 1}}
+    req = urllib.request.Request(
+        host + "/api/chat", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=wait):
+            pass
+    except OSError:
+        pass   # 예열 실패로 setup 을 죽이지는 않는다 — 채팅이 다시 시도한다
 
 
 def _main():
