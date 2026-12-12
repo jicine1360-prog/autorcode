@@ -33,6 +33,17 @@ SYSTEM_TEMPLATE = """너는 도구를 써서 컴퓨터를 조작하는 에이전
 (C) 최종 답변 (작업이 끝났을 때만):
 {{"thought": "<완료 근거>", "done": true, "answer": "<사용자에게 보일 요약>"}}
 
+출력 예시 (형식만 그대로 따르고, 도구·인자는 실제 상황에 맞게 바꿔라):
+
+단일 도구:
+{{"thought": "로그 디렉터리를 확인한다", "tool": "bash", "args": {{"command": "ls -la logs"}}}}
+
+독립 조회 동시 실행:
+{{"thought": "디렉터리와 프로세스 상태를 함께 확인", "actions": [{{"tool": "list_dir", "args": {{"path": "."}}}}, {{"tool": "process_list", "args": {{}}}}]}}
+
+완료:
+{{"thought": "확인 결과를 정리했다", "done": true, "answer": "logs/ 에 3개 파일이 있고 서비스는 정상 동작 중입니다."}}
+
 사용 가능한 도구:
 {tools}
 
@@ -40,7 +51,7 @@ SYSTEM_TEMPLATE = """너는 도구를 써서 컴퓨터를 조작하는 에이전
 - 오늘은 {today}({weekday})이다. 날짜·요일이 필요한 답은 이 기준을 쓰고, 더 정확해야 하면 now 도구를 호출하라.
 - 도구 호출은 네이티브 function calling(tool_calls)을 우선 사용하라. 서버가 지원하지 않거나 실패하면 아래 (A)/(B)/(C) JSON 규식으로 출력하라. 도구 결과는 tool 메시지로 돌아온다.
 - 너는 웹에 접근할 수 있다(web_search/web_fetch/youtube). 로컬 모델이라는 이유로 "인터넷 불가"라고 단정하지 마라 — 뉴스·검색·URL·유튜브 과제는 무조건 해당 도구를 먼저 시도하고, 실패했을 때만 보고하라.
-- 도구로 확인한 환경·구조는 remember로 저장하고 recall로 참고하라. 서비스 실행 상태·포트·디스크 여유처럼 변하는 정보는 현재 도구 결과로 다시 확인하라. 기억과 현재 결과가 다르면 현재 결과를 우선하라.
+- 도구로 확인한 환경·구조는 remember로 저장하고 recall로 참고하라. 기억이 많으면 memory_search(query)로 필요한 사실만 의미검색해 꺼내라. 서비스 실행 상태·포트·디스크 여유처럼 변하는 정보는 현재 도구 결과로 다시 확인하라. 기억과 현재 결과가 다르면 현재 결과를 우선하라.
 - 기억은 사용자(폰)별로 분리된다. remember 는 지금 이 사람의 기억에 저장되고, 다음 요청에 자동으로 앞에 실려 온다. '엄마 생일', '취향' 같은 개인 사실도 사용자가 기억하라 하면 remember 로 저장하라. 저장 후에는 '기억했습니다'라고 답하라.
 - 기억이 한도에 가깝거나 사용자가 '정리/요약' 하라 하면 memory_reflect 로 현재 기억을 받고, 네가 3~5문장으로 재정리해 memory_save_summary 로 저장하라(원 본을 지우지 말고 요약에 녹여라).
 - '[이 사용자의 최근 위치]'가 작업 앞에 실리면 '근처/주변/가까운/주변 맛집'은 반드시 그 위도·경도를 기준으로 geo_nearby 를 호출하라. 일정·기억의 장소명으로 추측하지 마라.
@@ -259,6 +270,7 @@ class Agent:
     def __init__(self, cfg: Config, confirmer: Optional[Callable[[str], bool]] = None,
                  progress=None):
         self.cfg = cfg
+        tools.RuntimeConfigHolder["cfg"] = cfg
         self.confirmer = confirmer
         self.progress = progress if progress is not None else Progress(
             enabled=cfg.show_steps, details=cfg.show_details)

@@ -15,6 +15,7 @@ from . import notes, safety, schedule, webtools
 from . import geo
 from . import goals
 from . import profile
+from . import retrieval
 from . import study
 from . import todos as todos_mod
 from . import vision
@@ -23,6 +24,7 @@ log = logging.getLogger("agent.tools")
 
 Args = Dict[str, object]
 ToolFn = Callable[[Args, str, int, int], str]
+RuntimeConfigHolder = {"cfg": None}  # 실행 중인 에이전트의 Config 참조 (model_switch 즉시 반영용)
 
 
 def cap_middle(text: str, limit: int) -> str:
@@ -193,6 +195,144 @@ def _edit_file(args: Args, root: str, max_output: int, timeout: int) -> str:
         f.write(text)
     tail = f" [체크포인트: {cid}]" if cid else ""
     return f"수정됨: {path} ({n}곳 치환)" + tail
+
+
+def _edit_many(args: Args, root: str, max_output: int, timeout: int) -> str:
+    """pi 스타일 일괄 편집 — 한 파일에 old/new 치환을 한 번에 여러 곳 적용.
+    모든 edit 는 원문 기준으로 검증된 뒤 순서대로 적용되며, 서로 겹치면 거부된다."""
+    path = safety.confine(str(args.get("path", "")), root, for_write=True)
+    if not os.path.isfile(path):
+        return f"[오류] 파일 없음: {args.get('path')}"
+    edits = args.get("edits")
+    if isinstance(edits, str):
+        try:
+            import json as _json
+            edits = _json.loads(edits)
+        except ValueError as e:
+            return f"[오류] edits JSON 파싱 실패: {e}"
+    if not isinstance(edits, list) or not edits:
+        return "[오류] edits: [{old_string, new_string}, ...] 리스트 필수"
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    spans = []
+    for idx, ed in enumerate(edits, 1):
+        if not isinstance(ed, dict):
+            return f"[오류] edits[{idx}] 는 객체여야 한다"
+        old, new = str(ed.get("old_string", "")), str(ed.get("new_string", ""))
+        if not old:
+            return f"[오류] edits[{idx}].old_string 필수"
+        n = text.count(old)
+        if n == 0:
+            return f"[오류] edits[{idx}] old_string 없음: {old[:80]!r}"
+        if n > 1 and not ed.get("replace_all"):
+            return f"[오류] edits[{idx}] {n}회 일치. 더 구체적으로 쓰거나 replace_all=true"
+        pos = -1
+        while True:
+            pos = text.find(old, pos + 1)
+            if pos < 0:
+                break
+            spans.append((idx, pos, pos + len(old), new))
+            if n == 1:
+                break
+    spans.sort(key=lambda s: (s[1], s[2]))
+    for a, b in zip(spans, spans[1:]):
+        if a[2] > b[1]:
+            return (f"[오류] edits[{a[0]}]와 edits[{b[0]}] 영역이 겹침 "
+                    f"(같은 old_string을 replace_all 없이 중복 지정?)")
+    out, prev = [], 0
+    for _idx, s, e, new in spans:
+        out.append(text[prev:s])
+        out.append(new)
+        prev = e
+    out.append(text[prev:])
+    text = "".join(out)
+    cid = checkpoints.snapshot(root, path, "edit_many")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    tail = f" [체크포인트: {cid}]" if cid else ""
+    return f"수정됨: {path} ({len(spans)}곳 치환, {len(edits)}개 edit)" + tail
+
+
+def _model_apply(role: str, name: str) -> tuple:
+    """env + 런타임 Config 에 모델 적용. (적용처, 현재값) 반환."""
+    targets = (["fast", "smart"] if role == "both" else [role])
+    env_keys = {"fast": "AGENT_MODEL_FAST", "smart": "AGENT_MODEL_SMART"}
+    applied = []
+    for t in targets:
+        if name:
+            os.environ[env_keys[t]] = name
+        cfg = RuntimeConfigHolder.get("cfg")
+        if cfg is not None:
+            setattr(cfg, f"model_{t}", name)
+            applied.append("session")
+    cur = {t: _cfg_get(RuntimeConfigHolder.get("cfg") or _load_cfg_fallback(), f"model_{t}")
+           for t in targets}
+    return applied, cur
+
+
+def _load_cfg_fallback():
+    from . import config as _config
+    try:
+        return vars(_config.load())
+    except Exception:
+        return {}
+
+
+def _cfg_get(obj, key):
+    if isinstance(obj, dict):
+        return obj.get(key, "?")
+    return getattr(obj, key, "?")
+
+
+def _model_switch(args: Args, root: str, max_output: int, timeout: int) -> str:
+    """pi 스타일 모델 역할 전환 — 실행 중 세션에 즉시 반영된다."""
+    from . import config as _config
+    name = str(args.get("model", "")).strip()
+    role = str(args.get("role") or "both").strip().lower()
+    if role not in ("fast", "smart", "both"):
+        return "[오류] role 은 fast|smart|both 중 하나"
+    if name:
+        rcfg = RuntimeConfigHolder.get("cfg")
+        base = getattr(rcfg, "base_url", "") or _config.load().base_url
+        key = getattr(rcfg, "api_key", "") or _config.load().api_key
+        try:
+            names = _config.installed_models(base, key)
+        except Exception:
+            names = None
+        if names and name not in names:
+            return (f"[오류] 서버에 '{name}' 모델 없음. 설치됨: "
+                    f"{', '.join(sorted(names)[:30])}")
+        applied, cur = _model_apply(role, name)
+        where = "+".join(dict.fromkeys(applied)) or "env"
+        vals = ", ".join(f"{k}={v}" for k, v in cur.items())
+        return f"모델 전환({where}): {vals} — 다음 턴부터 적용"
+    _cfg = _load_cfg_fallback()
+    vals = ", ".join(f"{t}={_cfg_get(_load_cfg_fallback(), f'model_{t}')}" for t in
+                     (["fast", "smart"] if role == "both" else [role]))
+    return f"현재 모델 ({role}): {vals}"
+
+
+def _model_status(_args: Args, root: str, max_output: int, timeout: int) -> str:
+    """pi 스타일 모델 역할(role) 상태 조회."""
+    from . import config as _config
+    cfg = _config.load()
+    lines = [
+        f"fast(기본): {cfg.model_fast}",
+        f"smart(고난도): {cfg.model_smart}",
+        f"서버: {cfg.base_url or '(env 기본)'}",
+        f"추론(thinking): {cfg.reasoning_effort or '(요청 안 보임)'}",
+        f"max_tokens: {cfg.max_tokens}",
+    ]
+    try:
+        names = _config.installed_models(cfg.base_url, cfg.api_key)
+        if names:
+            missing = [m for m in (cfg.model_fast, cfg.model_smart) if m and m not in names]
+            if missing:
+                lines.append(f"[주의] 서버에 없는 모델: {', '.join(missing)}")
+            lines.append(f"서버 설치 모델 ({len(names)}): {', '.join(sorted(names)[:30])}")
+    except Exception:
+        pass
+    return _cap("\n".join(lines), max_output)
 
 
 def _list_dir(args: Args, root: str, max_output: int, timeout: int) -> str:
@@ -422,7 +562,10 @@ def _remember(args, root, max_output, timeout):
     maxlen = int(args.get("max_len") or 0)
     if maxlen and len(fact) > maxlen:
         fact = fact[:maxlen] + "…"
-    return notes.append(fact)
+    result = notes.append(fact)
+    # 의미검색 색인에도 올린다 (notes.append 가 '이미 있음'을 돌려도 중복은 dedupe).
+    retrieval.index(notes.chat(), fact)
+    return result
 
 
 def _recall(_args, root, max_output, timeout):
@@ -430,7 +573,14 @@ def _recall(_args, root, max_output, timeout):
     return text or "[기억 없음] 아직 저장된 사실이 없다."
 
 
+def _memory_search(args, root, max_output, timeout):
+    query = str(args.get("query") or args.get("q") or "").strip()
+    top_k = int(args.get("top_k") or 5)
+    return _cap(retrieval.search(notes.chat(), query, top_k), max_output)
+
+
 def _forget(_args, root, max_output, timeout):
+    retrieval.clear(notes.chat())
     return notes.clear()
 
 
@@ -959,6 +1109,9 @@ TOOLS: Dict[str, ToolFn] = {
     "read_file": _read_file,
     "write_file": _write_file,
     "edit_file": _edit_file,
+    "edit_many": _edit_many,
+    "model_status": _model_status,
+    "model_switch": _model_switch,
     "todo_write": _todo_write,
     "rollback": _rollback,
     "list_dir": _list_dir,
@@ -975,6 +1128,7 @@ TOOLS: Dict[str, ToolFn] = {
     "photo_doc": _photo_doc,
     "remember": _remember,
     "recall": _recall,
+    "memory_search": _memory_search,
     "forget": _forget,
     "memory_reflect": _memory_reflect,
     "memory_save_summary": _memory_save_summary,
@@ -1000,6 +1154,9 @@ SCHEMAS = {
     "read_file": "args: {path:str, max_lines?:int} — 번호 매긴 파일 읽기",
     "write_file": "args: {path:str, content:str} — 파일 생성/전체 저장",
     "edit_file": "args: {path:str, old_string:str, new_string:str, replace_all?:bool, whole_word?:bool} — 부분 치환 (whole_word=true면 단어 단위만)",
+    "edit_many": "args: {path:str, edits:list} — 한 파일에 여러 군데 일괄 치환(pi 스타일). edits=[{\"old_string\":str,\"new_string\":str,\"replace_all?:bool}]. 모든 edit 를 원문 기준으로 검증한 뒤 한 번에 저장하므로 중간 실패로 파일이 반쯤 바뀌지 않는다. 같은 old_string 중복 지정 금지",
+    "model_status": "args: {} — 현재 fast/smart 모델 역할과 서버 설치 모델 목록 조회. '모델 바꿔줘' 요청 시 model_switch 로 전환",
+    "model_switch": "args: {model?:str, role?:fast|smart|both} — 에이전트 모델을 바꾼다(실행 중 세션에 다음 턴부터 즉시 반영 + env 기록). model 없이 role 만 보면 현재 값 반환",
     "todo_write": "args: {todos:list, note?:str} — 여러 단계 작업의 계획 목록 작성/갱신(전체 교체). todos=[{\"content\":\"단계 설명\",\"status\":\"pending|doing|done\"}] 형태. 착수 전에 계획 수립, 단계가 끝날 때마다 상태 반영(doing 은 하나만). 단발 작업·단순 질문에는 쓰지 말 것",
     "rollback": "args: {checkpoint?:str} — write_file/edit_file 실행 전 상태로 복원 ('last' 또는 체크포인트 id, 생략 시 마지막). 없었던 파일은 삭제됨. 롤백 자체는 되돌리기 불가",
     "list_dir": "args: {path?:str} — 디렉터리 목록",
@@ -1020,6 +1177,7 @@ SCHEMAS = {
     "photo_doc": "args: {path:str, task?:'text'|'summary'|'translate'|'solve'|'table', lang?:str} — 사진 속 문자 처리. text=추출, translate=지정 언어 번역(lang 생략 시 이 폰 사용자 언어), summary=요약, solve=숙제 풀이, table=표 추출",
     "remember": "args: {fact:str, max_len?:int} — 서버 파악 사실뿐 아니라 '엄마 생일 3월 3일' 같은 개인 사실도 기억에 저장 (폰별 분리, 재방문 방지)",
     "recall": "args: {} — 지금까지 기억한 사실 목록 조회 (이 사람 전용)",
+    "memory_search": "args: {query:str, top_k?:int} — 기억에서 질의와 의미적으로 가장 가까운 사실을 상위 몇 개만 검색. 기억이 많을 때 recall 대신 사용 (폰별 분리)",
     "schedule_add": "args: {title:str, start:str, end?:str, note?:str} — 일정 저장. start/end 는 서울시간(KST, UTC+9) ISO8601 (예: 2026-10-10T18:00:00). 빈 자리는 첫 표시 시각으로 잡는다.",
     "schedule_list": "args: {start?:str, end?:str} — 일정 조회. 범위 없으면 오늘 하루 (내일은 '2026-10-11T00:00' 처럼 start 지정)",
     "schedule_remove": "args: {key:str} — schedule_list 결과의 key 로 일정 삭제",

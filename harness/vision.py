@@ -81,7 +81,7 @@ def describe(path: str, question: str = "", timeout: int = 90) -> str:
             {"type": "image_url",
              "image_url": {"url": f"data:{mime};base64,{b64}"}},
         ]}],
-        "max_tokens": 700,
+        "max_tokens": 1600,  # strata thinking 모델: reasoning 이 토큰을 먼저 소진하면 content 가 null 이 된다
         "temperature": 0.2,
     }
     try:
@@ -91,7 +91,11 @@ def describe(path: str, question: str = "", timeout: int = 90) -> str:
         return (f"[오류] vision 모델 응답 실패: {type(e).__name__}: {str(e)[:120]} "
                 f"(AUTORCODE_VISION_MODEL={model!r} 이 ollama 에 설치됐는지 확인)")
     try:
-        content = data["choices"][0]["message"]["content"]
+        msg = data["choices"][0]["message"]
+        content = msg.get("content")
+        if isinstance(content, str) and not content.strip():
+            # thinking 모델이 reasoning 에서 토큰을 다 쓴 경우 — reasoning 마지막 문장을 회수
+            content = (msg.get("reasoning_content") or "").strip()
     except (KeyError, IndexError, TypeError):
         return f"[오류] 응답 형식 이상: {json.dumps(data, ensure_ascii=False)[:200]}"
     if isinstance(content, list):  # 일부 서버는 파트 배열로 준다

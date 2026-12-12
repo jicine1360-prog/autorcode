@@ -90,7 +90,7 @@ _TOOL_ICON = {
     "bash": "$", "read_file": "■", "write_file": "✎", "edit_file": "✎",
     "list_dir": "▤", "grep_files": "⌕", "find_files": "⌕",
     "web_search": "⌕", "web_fetch": "▼", "youtube": "▶",
-    "remember": "✚", "recall": "↺", "forget": "␡",
+    "remember": "✚", "recall": "↺", "memory_search": "⌕", "forget": "␡",
 }
 _STATUS_STYLE = {"완료": "green", "실패": "red", "시간초과": "yellow", "거부": "yellow"}
 
