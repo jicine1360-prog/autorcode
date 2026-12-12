@@ -1161,7 +1161,7 @@ SCHEMAS = {
     "rollback": "args: {checkpoint?:str} — write_file/edit_file 실행 전 상태로 복원 ('last' 또는 체크포인트 id, 생략 시 마지막). 없었던 파일은 삭제됨. 롤백 자체는 되돌리기 불가",
     "list_dir": "args: {path?:str} — 디렉터리 목록",
     "subagent": "args: {task:str, tasks?:[str], model?:str, timeout?:int} — 독립 autorcode 인스턴스에 작업 위임(tasks 여러 개면 병렬). 서브는 자동승인으로 돌고 최종 답변만 돌려준다. 긴 작업·병렬 조사용",
-    "omp_harness": "args: {task:str, timeout?:int} — PC의 omp 코딩 하네스에 작업 위임(파일·셸·전체 코드베이스 자유, 기본 타임아웃 900초). 폰별 세션이 유지되어 이전 작업 맥락을 이어간다. 코드 작성·수정, repo 조사, 장기 실행 빌드 등 PC 작업에 사용",
+    "omp_harness": "args: {task:str, timeout?:int} — PC의 omp 코딩 하네스에 작업 위임(파일·셸·전체 코드베이스 자유, 기본 타임아웃 900초). 세션이 유지되어 같은 repo 후속 작업은 이전 맥락을 이어간다. 여러 파일에 걸친 코드 작성·수정·리팩터, 코드베이스 조사, 장기 실행 빌드·테스트처럼 무거운 PC 코딩 작업에 사용. 단순 조회·단발 명령은 직접 처리하라",
     "grep_files": "args: {pattern:str, path?:str, max_matches?:int} — 정규식 내용 검색",
     "system_info": "args: {section?:'all'|'host'|'cpu'|'mem'|'gpu'|'models'|'disk'} — 지금 실행 중인 기기의 라이브 상태(CPU/RAM/GPU VRAM/상주 모델/디스크). 설치 목록이 아니라 구동 중 값",
     "service_status": "args: {state?:'all'|'active'|'failed'|'inactive'} — 서버의 사용자 서비스 상태 조회 (읽기 전용)",

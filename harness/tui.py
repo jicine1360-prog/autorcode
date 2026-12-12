@@ -16,7 +16,7 @@ import 하는 시점이 아니라 ``run_tui`` 호출 시점에 안내 메시지�
    Ctrl+V     텍스트 붙여넣기(여러 줄은 한 줄로 합침)
    /voice     음성방 참여 — 폰/PC 브라우저 마이크와 같은 대화(터미널은 자막·타이핑으로 참여)
    /duet      봇끼리 대화 — /duet <주제> 로 로이와 봇이 자동 대화(각자 다른 목소리), /duet stop 중단
-   슬래시     /help /model /sessions /theme /status /tools /clear /auto /approve /pause /resume /cancel /compact /copy /image /voice /duet /mini /update /quiet /todo /quit
+   슬래시     /help /model /sessions /theme /status /tools /clear /auto /approve /pause /resume /cancel /compact /copy /image /omp /voice /duet /mini /update /quiet /todo /quit
 """
 import difflib
 import glob
@@ -30,6 +30,17 @@ import urllib.parse
 from contextlib import contextmanager
 
 from harness.progress import Activity, clean, result_status, short
+from harness.tokens import count as _tok_count
+
+
+def _fmt_tok(n):
+    """토큰 수를 한 눈에 짧게: 1,240 → 1.2k."""
+    n = int(n)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k"
+    return f"{n:,}"
 
 # ------------------------------------------------------------------ 드래그-떼면 즉시 복사
 # Textual Screen._selecting(드래그 중)이 False로 바뀌는(마우스 뗀) 시점을 가로채
@@ -431,7 +442,9 @@ def _build_app_classes():
             if self._result is None:
                 return " 실행 중… "
             status = result_status(self._result)
-            return f" {status} · {self._elapsed:.1f}s · {len(self._result):,}자 "
+            tok = _tok_count(self._result)
+            rate = tok / max(0.1, self._elapsed)
+            return f" {status} · {self._elapsed:.1f}s · {_fmt_tok(tok)}tok · {rate:,.0f} tok/s "
 
         def _head(self):
             if self._result is None:
@@ -659,6 +672,7 @@ def _build_app_classes():
             self.permissions = permissions or cfg.permissions_mode
             self.agent = None
             self.busy = False
+            self._omp_run = False
             self._activity = None
             self._recv = ""
             self._cards = {}
@@ -679,6 +693,14 @@ def _build_app_classes():
             self._voice_talk = False
             self._voice_player = None
             self._voice_seen = set()
+            # -- 토큰 통계 --
+            self._run_t0 = None        # 이번 작업 시작 시각 (None = 유휴)
+            self._run_base = 0         # 사용자 입력 토큰
+            self._stream_buf = []      # 스트림 조각(틱마다 소각)
+            self._stream_tok = 0       # 소각된 스트림 토큰 누적
+            self._sess_tok = 0         # 세션 누적 생성+입력 토큰
+            self._sess_sec = 0.0       # 세션 누적 작업 시간
+            self._last = None          # (토큰, 초) 마지막 완료 작업
 
         # ---- 수명주기 ----
         def compose(self) -> ComposeResult:
@@ -699,6 +721,7 @@ def _build_app_classes():
                 ("  autorcode TUI\n", "bold"),
                 (f"  모델 {self.cfg.model_fast}  ·  작업 위치 {self.cfg.workspace_root}\n", "dim"),
                 ("  Enter 전송 · Ctrl+V 붙여넣기 · Ctrl+G 그림 · Ctrl+P 팔레트 · F2 모델 · F3 세션 · Ctrl+T 테마\n", "dim"),
+                ("  /omp <작업> 코딩 하네스 직행 · 상태바에 실시간 tok/s\n", "dim"),
             ))
             self.query_one("#prompt", Input).focus()
             self.query_one("#slashmenu", OptionList).display = False
@@ -816,7 +839,11 @@ def _build_app_classes():
 
         def handle_text_delta(self, text):
             """수신 중인 모델 글자를 로그에 실시간으로 흘린다 (여기처럼 쫙쫙)."""
-            if not text or self._live_json:
+            if not text:
+                return
+            if self._run_t0 is not None:
+                self._stream_buf.append(text)
+            if self._live_json:
                 return
             self._live_buf += text
             if self._live is None:
@@ -883,6 +910,33 @@ def _build_app_classes():
                 self._mount(card)
             card.set_result(result, elapsed)
 
+        def _run_started(self):
+            """새 작업 시작 — 라이브 토큰 카운터 리셋."""
+            self._run_t0 = time.monotonic()
+            self._stream_buf = []
+            self._stream_tok = 0
+
+        def _tok_rate(self, now=None):
+            """(진행중 생성 토큰, 초당 토큰). 유휴이면 (0, None)."""
+            if self._run_t0 is None:
+                return 0, None
+            now = time.monotonic() if now is None else now
+            sec = max(0.1, now - self._run_t0)
+            return self._stream_tok, self._stream_tok / sec
+
+        def _finish_run_stats(self, answer):
+            """작업 종료 — 누적 통계 갱신과 마지막 작업 스냅샷."""
+            if self._run_t0 is None:
+                return
+            sec = time.monotonic() - self._run_t0
+            tok = self._run_base + max(self._stream_tok, _tok_count(str(answer)))
+            self._sess_tok += tok
+            self._sess_sec += sec
+            self._last = (tok, sec)
+            self._run_t0 = None
+            self._stream_buf = []
+            self._stream_tok = 0
+
         def _render_activity(self):
             try:
                 w = self.query_one("#activity", Static)
@@ -895,13 +949,27 @@ def _build_app_classes():
             ch = frames[self._spin % len(frames)]
             label = short(self._activity[0], 100)
             elapsed = time.monotonic() - self._activity[2]
-            extra = f" · {self._recv}" if self._recv else ""
-            w.update(Text(f"  {ch} {label} · {elapsed:.1f}s{extra}", style="dim"))
+            parts = [(f"  {ch} ", "magenta"), (label, "bold"), (f" · {elapsed:.1f}s", "dim")]
+            gen, rate = self._tok_rate()
+            if gen:
+                parts.append((f" · {_fmt_tok(gen)}tok", "cyan"))
+                if rate:
+                    parts.append((f" · {rate:,.0f} tok/s", "bright_green bold"))
+            if self._recv:
+                parts.append((f" · {self._recv}", "dim"))
+            w.update(Text.assemble(*parts))
 
         def _tick(self):
             self._spin += 1
+            # 스트림 조각을 이 틱에 토큰으로 소각 — 실시간 tok/s 의 눈금
+            if self._stream_buf:
+                buf = "".join(self._stream_buf)
+                self._stream_buf = []
+                self._stream_tok += _tok_count(buf)
             if self._activity:
                 self._render_activity()
+            if self._run_t0 is not None:
+                self._refresh_status()
 
         # ---- 로그 헬퍼 ----
         def _mount(self, widget):
@@ -920,25 +988,41 @@ def _build_app_classes():
             model = getattr(self, "_status_model", self.cfg.model_fast)
             tier = getattr(self, "_status_tier", "-")
             step = getattr(self, "_status_step", None)
-            step_s = f"step {step[0]}/{step[1]}" if step else ""
             ws = short(getattr(self, "_status_ws", self.cfg.workspace_root), 40)
             perm = self.cfg.permissions_mode + ("/auto" if self.cfg.auto_yes else "") \
                 + ("/pause" if self._paused else "")
-            right = f"{step_s} · 권한 {perm}".strip()
+            perm_style = "bold green" if self.cfg.auto_yes or self._project_approved else "cyan"
+            if self._paused:
+                perm_style = "bold yellow"
             parts = [
                 (" autorcode ", "bold reverse"),
-                (f"  {model} ", "bold"),
-                (f"[{tier}] ", "dim"),
-                (f"· {ws}", "dim"),
-                (f"   {right}", "dim"),
+                (f"  {model} ", "bold magenta"),
+                (f"[{tier}] ", "bright_cyan"),
             ]
+            if step:
+                parts.append((f" {step[0]}/{step[1]} ", "bold yellow"))
+            parts.append((f"· {ws} ", "dim"))
+            parts.append((f"· {perm} ", perm_style))
+            if self._run_t0 is not None:
+                gen, rate = self._tok_rate()
+                parts.append((" ▶ ", "bold red"))
+                parts.append((f"{_fmt_tok(gen)}tok", "bold cyan"))
+                if rate:
+                    parts.append((f" · {rate:,.0f} tok/s", "bold bright_green"))
+            else:
+                if self._last:
+                    tok, sec = self._last
+                    rate = tok / max(0.1, sec)
+                    parts.append((f" · last {_fmt_tok(tok)}tok {rate:,.0f}tok/s", "green"))
+                if self._sess_tok:
+                    parts.append((f" · sess {_fmt_tok(self._sess_tok)}tok", "dim"))
             if getattr(self, "_attachment", None):
                 parts.append((f"  첨부 {len(self._attachment)}", "bold yellow"))
             mini = getattr(self, "_mini_status", "")
             if mini:
                 parts.append((f"  ⚡ {mini}", "dim cyan"))
             if self._voice_on:
-                parts.append(("  🎤 음성방", "bold green"))
+                parts.append(("  🎤 음성방", "bold bright_magenta"))
             w.update(Text.assemble(*parts))
 
         # ---- 입력 ----
@@ -1015,6 +1099,8 @@ def _build_app_classes():
                 return
             self._mount(UserMessage(shown))
             self.busy = True
+            self._run_base = _tok_count(full)
+            self._run_started()
             self._run_task(full)
 
         @work(thread=True, exclusive=True)
@@ -1025,8 +1111,26 @@ def _build_app_classes():
                 answer = f"[오류] {e}"
             self.call_from_thread(self._finish_task, answer)
 
+        @work(thread=True, exclusive=True)
+        def _run_omp_task(self, task):
+            """omp 하네스 직행 — agent 루프 없이 run_omp 한 번. 프롬프트 주입 없음.
+
+            세션 키는 agent 루프의 omp_harness 도구 호출과 같은 'shared'(PC 로컬)를
+            써서 직접 지시와 위임 작업이 하나의 omp 맥락을 공유한다.
+            """
+            from harness.tools import run_omp
+            tmo = int(os.getenv("AUTORCODE_OMP_TIMEOUT", "900"))
+            try:
+                answer = run_omp(task, self.cfg.workspace_root, tmo)
+            except Exception as e:
+                answer = f"[omp 오류] {type(e).__name__}: {e}"
+            self.call_from_thread(self._finish_task, answer)
+
         def _finish_task(self, answer):
             self.busy = False
+            self._omp_run = False
+            self._finish_run_stats(answer)
+            self._refresh_status()
             self.handle_activity_end()
             summary, ans = _split_answer(answer)
             if self._live is not None and self._live_buf.strip():
@@ -1238,6 +1342,19 @@ def _build_app_classes():
                     self._attach_path(rest)
                 else:
                     self._attach_clipboard()
+            elif cmd == "/omp":
+                if self.busy:
+                    self._notice("이미 작업이 실행 중입니다 — /cancel 후 다시 시도하세요", "warn")
+                elif not rest:
+                    self._notice("사용법: /omp <작업> — agent 루프 없이 omp 코딩 하네스에 바로 지시. "
+                                 "작업 위치는 현재 워크스페이스, 세션은 연속 유지", "info")
+                else:
+                    self._mount(UserMessage(task))
+                    self.busy = True
+                    self._omp_run = True
+                    self._run_base = _tok_count(task)
+                    self._run_started()
+                    self._run_omp_task(rest)
             elif cmd == "/voice":
                 self._voice_toggle(rest)
             elif cmd == "/duet":
@@ -1677,13 +1794,20 @@ def _build_app_classes():
 
         def action_cancel_run(self):
             if self.busy:
+                omp = self._omp_run
                 if self.agent:
                     self.agent.cancel()
                 self._paused = False
                 self.workers.cancel_all()
                 self.busy = False
+                self._omp_run = False
+                self._run_t0 = None
+                self._stream_buf = []
+                self._stream_tok = 0
                 self.handle_activity_end()
-                self._notice("작업 취소 요청 — 진행 중 도구는 백그라운드에서 정리됩니다", "warn")
+                self._notice("omp 프로세스는 백그라운드가 끝까지 돌고 답만 버려집니다 — /cancel "
+                             "후 바로 새 작업 가능" if omp else
+                             "작업 취소 요청 — 진행 중 도구는 백그라운드에서 정리됩니다", "warn")
                 self._refresh_status()
             else:
                 try:
@@ -1807,6 +1931,7 @@ SLASH_HELP = {
     "/compact": "세션 요약·정리",
     "/copy": "선택 복사 (all=답변 전체, image=그림, share <경로>=공유링크)",
     "/image": "그림 첨부 (경로 생략 시 클립보드)",
+    "/omp": "agent 루프 없이 omp 코딩 하네스에 바로 지시 — /omp <작업>",
     "/voice": "음성방 참여 on|off — 폰/PC 브라우저와 같은 대화",
     "/duet": "봇끼리 대화 시작 /duet <주제> · 중단 /duet stop",
     "/mini": "autormini — GPU/RAM/NVMe 자동 분산 35B MoE (/mini [모델])",

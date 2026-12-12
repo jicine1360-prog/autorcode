@@ -130,6 +130,66 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                        if type(c).__name__ == "Notice"]
             self.assertTrue(any("도구" in n for n in notices))
 
+    async def test_slash_omp_delegates_to_harness(self):
+        """/omp 는 agent 루프 없이 run_omp 직행 — 결과는 AssistantMessage 로 뜬다."""
+        from unittest import mock
+        app = await self._app()
+        async with app.run_test(size=(100, 32)) as pilot:
+            await pilot.pause(0.3)
+            with mock.patch("harness.tools.run_omp", return_value="omp: 리팩터 완료") as m:
+                app.query_one("#prompt").value = "/omp src 정리해줘"
+                await pilot.press("enter")
+                await self._settle(pilot, app)
+                await pilot.pause(0.3)
+                m.assert_called_once()
+                args = m.call_args.args
+                self.assertEqual(args[0], "src 정리해줘")
+                self.assertEqual(args[1], app.cfg.workspace_root)
+            texts = [str(getattr(c, "source", None) or c.render())
+                     for c in app.query_one("#log").children]
+            self.assertTrue(any("omp: 리팩터 완료" in t for t in texts))
+            self.assertTrue(any("src 정리해줘" in t for t in texts))
+
+    async def test_slash_omp_without_args_shows_usage(self):
+        app = await self._app()
+        async with app.run_test(size=(100, 32)) as pilot:
+            await pilot.pause(0.3)
+            app.query_one("#prompt").value = "/omp"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            self.assertFalse(app.busy)
+            notices = [str(c.render()) for c in app.query_one("#log").children
+                       if type(c).__name__ == "Notice"]
+            self.assertTrue(any("사용법" in n for n in notices))
+
+    async def test_statusbar_shows_tok_stats(self):
+        """스트림 중 tok/s 가 상태바에 뜨고, 완료 후 last 통계가 남는다."""
+        from io import StringIO
+        from rich.console import Console
+        from harness.progress import Activity
+
+        def status_text(app):
+            buf = StringIO()
+            Console(file=buf, width=200).print(app.query_one("#status").content)
+            return buf.getvalue()
+
+        app = await self._app()
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause(0.3)
+            app._run_base = 10
+            app._run_started()
+            app.handle_activity_start("모델 응답 대기", Activity("t"))
+            for _ in range(6):
+                app.handle_text_delta("안녕하세요 반가워요 토큰 세는 중입니다 ")
+                await pilot.pause(0.13)
+            self.assertIn("tok/s", status_text(app))
+            self.assertFalse(app._stream_buf, "틱마다 스트림 조각이 소각되어야 한다")
+            app._finish_task("완료되었습니다")
+            await pilot.pause(0.2)
+            status = status_text(app)
+            self.assertIn("last", status)
+            self.assertIn("tok", status)
+
     async def test_approval_modal(self):
         async def one(key, expected):
             app = await self._app(auto_yes=False)

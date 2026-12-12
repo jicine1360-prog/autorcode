@@ -13,6 +13,8 @@
 /omp ~/proj 빌드 오류 고쳐줘
 ```
 에이전트 루프 없이 omp 세션으로 직행. `/omp` 만 보내면 사용법 안내.
+PC 의 autorcode TUI에도 같은 `/omp <작업>` 이 있다(agent 루프 없이 omp 직행,
+세션 키는 `shared` — TUI 안의 omp_harness 도구 위임과 같은 맥락을 공유).
 
 ### 세션 연속성
 - 세션은 폰(chat id)별로 분리 저장: `~/.autorcode/omp-sessions/<chat>`
